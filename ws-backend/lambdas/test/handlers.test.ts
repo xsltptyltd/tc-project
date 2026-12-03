@@ -4,7 +4,7 @@
 // and the transport records what would have been posted and to which endpoint.
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ServerEvent } from 'tc-protocol';
-import { INVITATION_TTL_SECONDS, MESSAGE_TTL_SECONDS } from 'tc-protocol';
+import { FILE_LINK_TTL_SECONDS, INVITATION_TTL_SECONDS, MESSAGE_TTL_SECONDS } from 'tc-protocol';
 import { DynamoStore } from '../src/adapters/dynamodb-store';
 import type { Deps } from '../src/core/ports';
 import { FakeDynamoDB } from './fake-dynamodb';
@@ -44,6 +44,7 @@ beforeEach(() => {
     messageTtlSeconds: MESSAGE_TTL_SECONDS,
     contacts: store, // one table for everything (D16)
     invitationTtlSeconds: INVITATION_TTL_SECONDS,
+    fileLinkTtlSeconds: FILE_LINK_TTL_SECONDS,
     transport: {
       async post(connectionId, event) {
         posted.push({ connectionId, event });

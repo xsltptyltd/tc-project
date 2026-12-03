@@ -108,3 +108,19 @@ export {
   newInvitationSecret,
   verifyInvitationMac,
 } from './invitation';
+
+export {
+  decryptFile,
+  encryptedFileSize,
+  encryptFile,
+  FILE_HEADER_BYTES,
+  FILE_PIECE_BYTES,
+  FILE_TAG_BYTES,
+  FileRejected,
+  isFileCheck,
+  isFileKey,
+  newFileKey,
+  type FileSecrets,
+  type Sink,
+  type Source,
+} from './file';

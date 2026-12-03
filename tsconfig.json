@@ -22,7 +22,7 @@
     "tc-client/test",
     "cli/src",
     "cli/test",
-    "mobile-app/src/stored-book.ts",
-    "mobile-app/test"
+    "vitest.config.mts",
+    "vitest.s3.config.mts"
   ]
 }

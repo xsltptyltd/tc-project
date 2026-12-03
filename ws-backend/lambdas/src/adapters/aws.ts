@@ -7,12 +7,14 @@ import {
   GoneException,
   PostToConnectionCommand,
 } from '@aws-sdk/client-apigatewaymanagementapi';
-import { INVITATION_TTL_SECONDS, MESSAGE_TTL_SECONDS } from 'tc-protocol';
+import { FILE_LINK_TTL_SECONDS, INVITATION_TTL_SECONDS, MESSAGE_TTL_SECONDS } from 'tc-protocol';
 import type { Deps, Transport } from '../core/ports';
 import { DynamoStore } from './dynamodb-store';
+import { S3FileStorage } from './s3-file-storage';
 
 // Kept across invocations of a warm Lambda; one deployment talks to one endpoint.
 let store: DynamoStore | undefined;
+let files: S3FileStorage | undefined;
 const managementClients = new Map<string, ApiGatewayManagementApiClient>();
 
 function apiGatewayTransport(endpoint: string): Transport {
@@ -45,6 +47,10 @@ export function awsDeps(requestContext: { domainName: string; stage: string }): 
   const table = process.env.DYNAMODB_TABLE;
   if (!table) throw new Error('DYNAMODB_TABLE is not set');
   store ??= new DynamoStore(table);
+  // Files on S3 if the deployment has a bucket (infra/s3); without one, asking for a file
+  // link is answered files_unavailable. Links are signed with the Lambda's role (D25).
+  const bucket = process.env.FILES_BUCKET;
+  if (bucket && files?.bucket !== bucket) files = new S3FileStorage({ bucket });
   return {
     store,
     transport: apiGatewayTransport(`https://${requestContext.domainName}/${requestContext.stage}`),
@@ -54,5 +60,7 @@ export function awsDeps(requestContext: { domainName: string; stage: string }): 
     // Invitations and contacts live in the same table (D16).
     contacts: store,
     invitationTtlSeconds: INVITATION_TTL_SECONDS,
+    ...(bucket && { files }),
+    fileLinkTtlSeconds: FILE_LINK_TTL_SECONDS,
   };
 }

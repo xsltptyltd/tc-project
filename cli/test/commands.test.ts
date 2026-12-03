@@ -22,3 +22,16 @@ describe('a line typed in the chat', () => {
     expect(parseLine('   ')).toEqual({ kind: 'skip' });
   });
 });
+
+describe('"> file <path>" in the chat', () => {
+  it('sends that file', () => {
+    expect(parseLine('> file ./photo.png')).toEqual({ kind: 'file', path: './photo.png' });
+    expect(parseLine('  > file   my photo.png  ')).toEqual({ kind: 'file', path: 'my photo.png' });
+  });
+
+  it('is an ordinary message without a path, or not at the start', () => {
+    expect(parseLine('> file')).toEqual({ kind: 'send', text: '> file' });
+    expect(parseLine('> files are nice')).toEqual({ kind: 'send', text: '> files are nice' });
+    expect(parseLine('see > file x')).toEqual({ kind: 'send', text: 'see > file x' });
+  });
+});

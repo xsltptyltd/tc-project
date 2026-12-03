@@ -17,7 +17,6 @@ import {
   MemoryContactBook,
   NotAContact,
   ProximityUnavailable,
-  REMEMBERED_IDS,
   REQUEST_TIMEOUT_MS,
   ServerError,
   TcClient,
@@ -717,28 +716,6 @@ describe('client', () => {
         JSON.stringify({ action: 'ack', messageId: 'm1' }),
         JSON.stringify({ action: 'ack', messageId: 'm1' }),
       ]);
-      await client.close();
-    } finally {
-      await fake.close();
-    }
-  });
-
-  it('remembers only the most recent ids, so a long-running app does not grow', async () => {
-    const total = REMEMBERED_IDS + 5;
-    const fake = await fakeServer((frame, socket) => {
-      if (frame !== JSON.stringify({ action: 'fetch' })) return;
-      for (let i = 0; i < total; i++) socket.send(JSON.stringify(envelope(`m${i}`, sealed)));
-      socket.send(JSON.stringify(envelope('m0', sealed))); // forgotten by now: shown again
-      socket.send(JSON.stringify(envelope(`m${total - 1}`, sealed))); // still remembered
-    });
-    const sealed = encryptFor(alice, bob.deviceId, { v: 1, text: 'x' });
-    try {
-      const client = clientFor(bob, fake.url);
-      const received: string[] = [];
-      client.onMessage((m) => received.push(m.id));
-      await client.connect();
-      await expect.poll(() => received.length).toBe(total + 1);
-      expect(received.at(-1)).toBe('m0');
       await client.close();
     } finally {
       await fake.close();

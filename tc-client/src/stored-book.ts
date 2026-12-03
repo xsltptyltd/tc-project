@@ -1,12 +1,14 @@
-// The phone's contact book (design/DECISIONS.md D20): the keys met in person, with their
-// initials, labels and aliases, kept in a key-value storage — the platform's secure
-// storage on the phone (./contact-book.ts), a Map in tests. It never leaves the device.
+// A device's contact book kept in a small key-value storage (design/DECISIONS.md D20):
+// the keys met in person, with their initials, labels and aliases — in the platform's
+// secure storage on the phone (mobile-app/src/contact-book.ts), a Map in tests. It never
+// leaves the device. Here rather than in the app because none of it depends on the
+// platform: the app only says where the values go.
 //
 // Secure storage holds small values only (about 2 kB each), so the list is written as
 // several pieces. A new version is written beside the old one and becomes the list when
 // one small value, the head, is changed to point at it: a write cut short by the app
 // being killed leaves the old list whole.
-import type { Contact, ContactBook } from 'tc-client';
+import type { Contact, ContactBook } from './contacts';
 
 export interface KeyValueStorage {
   get(key: string): Promise<string | null>;

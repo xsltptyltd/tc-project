@@ -13,7 +13,7 @@ export interface Profile extends Identity {
   initials?: Initials;
   /** The only keys this profile encrypts to and shows messages from (D20). */
   contacts?: Contact[];
-  /** Made by `npm run simulation`, which may replace it when run again. */
+  /** Made by `npm run simulate-contact-list` or `simulate-file-exchange`, which may replace it when run again. */
   simulated?: boolean;
 }
 

@@ -9,6 +9,10 @@
 //                           one per side, written and deleted in pairs (D5)
 //   invitation              PK INVITATION#<tokenId>        SK INVITATION
 //                           + `acceptedBy` once accepted; `ttl` = its expiry (D18)
+//   file                    PK FILE#<fileId>               SK FILE
+//                           who sends it, to whom, its size; `ttl` = its expiry (D22)
+//   file grant, one per     PK DEVICE#<to>                 SK FILE#<fileId>
+//     receiver              gone once that receiver has the file (D24)
 //
 // Tested without AWS: the item shaping directly, and the whole class through an
 // in-memory stand-in for the DynamoDB client (test/fake-dynamodb.ts), with the same
@@ -25,7 +29,7 @@ import {
   type QueryCommandInput,
 } from '@aws-sdk/lib-dynamodb';
 import type { DeviceId, Envelope } from 'tc-protocol';
-import type { Connection, ContactStore, InvitationRecord, Store } from '../core/ports';
+import type { Connection, ContactStore, FileGrant, FileRecord, InvitationRecord, Store } from '../core/ports';
 
 const DEVICE = (deviceId: DeviceId) => `DEVICE#${deviceId}`;
 const CONNECTION = (connectionId: string) => `CONNECTION#${connectionId}`;
@@ -132,6 +136,39 @@ export function invitationItem(invitation: InvitationRecord) {
 export function invitationFrom(item: Record<string, unknown>): InvitationRecord {
   const { tokenId, inviter, initials, expiresAt, acceptedBy } = item as ReturnType<typeof invitationItem>;
   return { tokenId, inviter, initials, expiresAt, ...(acceptedBy !== undefined && { acceptedBy }) };
+}
+
+/** The file itself, by id: who sent it, and to whom — to know when nobody is left waiting. */
+export function fileKey(fileId: string) {
+  return { PK: `FILE#${fileId}`, SK: 'FILE' };
+}
+
+export function fileItem(file: FileRecord) {
+  return {
+    ...fileKey(file.fileId),
+    ...file,
+    // DynamoDB deletes it some time after it expires; reads never rely on that (D8).
+    ttl: file.expiresAt,
+  };
+}
+
+/**
+ * A receiver's grant, in its own partition, like a message: asking for a download link
+ * names the file and comes from the receiver, so it is one exact read — and only reaches
+ * the asker's own. Deleted when that receiver has the file (D24).
+ */
+export function grantKey(to: DeviceId, fileId: string) {
+  return { PK: DEVICE(to), SK: `FILE#${fileId}` };
+}
+
+export function grantItem(file: FileRecord, to: DeviceId) {
+  const grant: FileGrant = { fileId: file.fileId, from: file.from, to, size: file.size, expiresAt: file.expiresAt };
+  return { ...grantKey(to, file.fileId), ...grant, ttl: file.expiresAt };
+}
+
+export function grantFrom(item: Record<string, unknown>): FileGrant {
+  const { fileId, from, to, size, expiresAt } = item as ReturnType<typeof grantItem>;
+  return { fileId, from, to, size, expiresAt };
 }
 
 /** The part of the DynamoDB document client the store uses; tests pass a stand-in. */
@@ -290,6 +327,81 @@ export class DynamoStore implements Store, ContactStore {
         await this.db.send(new DeleteCommand({ TableName: this.table, Key: messageKey(to, item.id as string) }));
       }
     }
+  }
+
+  async putFile(file: FileRecord): Promise<void> {
+    // The file and every grant, or nothing: a receiver without its grant could never get
+    // the file, and the file could never be released.
+    await this.db.send(
+      new TransactWriteCommand({
+        TransactItems: [
+          { Put: { TableName: this.table, Item: fileItem(file) } },
+          ...file.to.map((to) => ({ Put: { TableName: this.table, Item: grantItem(file, to) } })),
+        ],
+      }),
+    );
+  }
+
+  async getFile(to: DeviceId, fileId: string, now: number): Promise<FileGrant | undefined> {
+    const { Item } = await this.db.send(
+      // Strongly consistent: the receiver may ask a moment after the sender was given
+      // the upload link — or a moment after it released it.
+      new GetCommand({ TableName: this.table, Key: grantKey(to, fileId), ConsistentRead: true }),
+    );
+    // Expiry is enforced on read, because TTL deletion can lag by days (D8).
+    if (!Item || (Item.expiresAt as number) <= now) return undefined;
+    return grantFrom(Item);
+  }
+
+  async releaseFile(to: DeviceId, fileId: string): Promise<boolean> {
+    try {
+      await this.db.send(
+        new DeleteCommand({
+          TableName: this.table,
+          Key: grantKey(to, fileId),
+          // Only a grant that is there: a second release, or a stranger's, does nothing.
+          ConditionExpression: 'attribute_exists(PK)',
+        }),
+      );
+    } catch (error) {
+      if (conditionFailed(error)) return false;
+      throw error;
+    }
+    // Own grant first, others' after: of two receivers releasing at once, the later one
+    // always sees that nobody is left. Both may — then the file is deleted twice, which
+    // is harmless.
+    const { Item } = await this.db.send(
+      new GetCommand({ TableName: this.table, Key: fileKey(fileId), ConsistentRead: true }),
+    );
+    if (!Item) return false; // expired and swept: its bytes go by age
+    for (const other of (Item.to as DeviceId[]).filter((r) => r !== to)) {
+      const grant = await this.db.send(
+        new GetCommand({ TableName: this.table, Key: grantKey(other, fileId), ConsistentRead: true }),
+      );
+      if (grant.Item) return false; // someone is still waiting for it
+    }
+    await this.db.send(new DeleteCommand({ TableName: this.table, Key: fileKey(fileId) }));
+    return true;
+  }
+
+  async releaseFilesBetween(a: DeviceId, b: DeviceId): Promise<string[]> {
+    // Grants sit in their receiver's partition: one query per direction, as for messages.
+    const gone: string[] = [];
+    for (const [from, to] of [[a, b], [b, a]] as const) {
+      const items = await this.queryAll({
+        TableName: this.table,
+        KeyConditionExpression: 'PK = :device AND begins_with(SK, :file)',
+        FilterExpression: '#from = :from',
+        ExpressionAttributeNames: { '#from': 'from' }, // FROM is a reserved word
+        ExpressionAttributeValues: { ':device': DEVICE(to), ':file': 'FILE#', ':from': from },
+        ProjectionExpression: 'fileId',
+        ConsistentRead: true,
+      });
+      for (const item of items) {
+        if (await this.releaseFile(to, item.fileId as string)) gone.push(item.fileId as string);
+      }
+    }
+    return gone;
   }
 
   async putInvitation(invitation: InvitationRecord): Promise<boolean> {

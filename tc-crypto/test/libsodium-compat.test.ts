@@ -5,7 +5,9 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { authSigningString, parseAuthToken } from 'tc-protocol';
 import {
   createAuthToken,
+  decryptFile,
   decryptFrom,
+  encryptFile,
   encryptFor,
   generateIdentity,
   init,
@@ -13,6 +15,7 @@ import {
   invitationMac,
   invitationMacString,
   invitationTokenId,
+  newFileKey,
   newInvitationSecret,
   type Identity,
 } from '../src';
@@ -103,5 +106,53 @@ describe('compatibility with libsodium', () => {
     const input = new Uint8Array([...sodium.from_string('tc-invite-token-v1:'), ...b64(key)]);
     const theirs = sodium.crypto_hash(input).slice(0, 32); // libsodium's crypto_hash is SHA-512
     expect(invitationTokenId(key)).toBe(sodium.to_base64(theirs, variant()));
+  });
+
+  it('opens an encrypted file with libsodium alone: secretbox pieces, and a SHA-512 chain for the check (D23)', async () => {
+    const PIECE = 64 * 1024;
+    const plain = new Uint8Array(2 * PIECE + 123).map((_, i) => (i * 7) % 256);
+    const key = newFileKey();
+    const parts: Uint8Array[] = [];
+    const { check } = await encryptFile([plain], key, (bytes) => void parts.push(bytes));
+    const file = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+    parts.reduce((offset, p) => (file.set(p, offset), offset + p.length), 0);
+
+    // The format, written again from its description, on libsodium's primitives only.
+    expect(sodium.to_string(file.subarray(0, 4))).toBe('TCF1');
+    const prefix = file.subarray(4, 20);
+    const sealedSize = PIECE + sodium.crypto_secretbox_MACBYTES;
+    let chain = sodium.crypto_hash(new Uint8Array([...sodium.from_string('tc-file-check-v1'), ...file.subarray(0, 20)]));
+    const opened: number[] = [];
+    for (let offset = 20, n = 0; offset < file.length; offset += sealedSize, n++) {
+      const sealed = file.subarray(offset, Math.min(offset + sealedSize, file.length));
+      const nonce = new Uint8Array(24);
+      nonce.set(prefix);
+      nonce[22] = n;
+      nonce[23] = offset + sealedSize >= file.length ? 1 : 0;
+      opened.push(...sodium.crypto_secretbox_open_easy(sealed, nonce, b64(key)));
+      chain = sodium.crypto_hash(new Uint8Array([...chain, ...sealed]));
+    }
+    expect(opened).toEqual([...plain]);
+    expect(sodium.to_base64(chain.slice(0, 32), variant())).toBe(check);
+  });
+
+  it('decrypts a file libsodium encrypted in the same format', async () => {
+    const key = sodium.crypto_secretbox_keygen();
+    const prefix = sodium.randombytes_buf(16);
+    const nonce = new Uint8Array(24);
+    nonce.set(prefix);
+    nonce[23] = 1; // one piece, the last
+    const header = new Uint8Array([...sodium.from_string('TCF1'), ...prefix]);
+    const sealed = sodium.crypto_secretbox_easy(sodium.from_string('made by libsodium'), nonce, key);
+    const chain = sodium.crypto_hash(
+      new Uint8Array([...sodium.crypto_hash(new Uint8Array([...sodium.from_string('tc-file-check-v1'), ...header])), ...sealed]),
+    );
+    const out: Uint8Array[] = [];
+    await decryptFile(
+      [new Uint8Array([...header, ...sealed])],
+      { key: sodium.to_base64(key, variant()), check: sodium.to_base64(chain.slice(0, 32), variant()) },
+      (bytes) => void out.push(bytes),
+    );
+    expect(sodium.to_string(out[0]!)).toBe('made by libsodium');
   });
 });

@@ -21,6 +21,9 @@ export async function removeContact(
   // Contact first, so nothing new can be sent between them while the messages go.
   await deps.contacts.removeContact(owner, contact);
   await deps.store.deleteMessagesBetween(owner, contact);
+  // And their files: each one's grants for the other's files end; a file nobody else is
+  // waiting for is deleted (D24).
+  for (const fileId of await deps.store.releaseFilesBetween(owner, contact)) await deps.files?.deleteFile(fileId);
   // The same answer whether or not they were contacts.
   await deps.transport.post(connectionId, { type: 'removed', contact });
 

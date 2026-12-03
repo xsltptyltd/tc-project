@@ -17,16 +17,20 @@ import {
   type ClientAction,
   type DeviceId,
   type ErrorCode,
+  type FileAttachment,
   type Initials,
   type ServerEvent,
 } from 'tc-protocol';
 import { ContactList, MemoryContactBook, nameOf, NotAContact, type Contact, type ContactBook } from './contacts';
 import type { Invitation, OpenInvitation } from './invitation';
 import type { Announcement, Proximity } from './proximity';
+import { RecentIds } from './recent-ids';
 
 export * from './contacts';
 export * from './invitation';
 export * from './proximity';
+export * from './recent-ids';
+export * from './stored-book';
 
 export interface IncomingMessage {
   id: string;
@@ -35,6 +39,37 @@ export interface IncomingMessage {
   /** What this device calls the sender: its alias, or its label (D13). */
   name: string;
   text: string;
+  /**
+   * A file sent with the message: its id, key and check value, to download it with
+   * `downloadLink` and decrypt it — then `acknowledgeFile` (D24).
+   */
+  file?: FileAttachment;
+}
+
+/**
+ * Where to upload a file for contacts (D22): PUT at most `size` bytes of ciphertext to
+ * `url` within `expiresIn` seconds. Then send each receiver the file id, key and check in
+ * a message (`send` with a file); each asks for its own link to download it.
+ */
+export interface UploadLink {
+  fileId: string;
+  to: DeviceId[];
+  size: number;
+  url: string;
+  expiresIn: number;
+}
+
+/** Where to download a file a contact sent: GET `url` within `expiresIn` seconds. */
+export interface DownloadLink {
+  fileId: string;
+  /** Always a contact: a file from anyone else is refused (D20). */
+  from: DeviceId;
+  /** What this device calls the sender: its alias, or its label (D13). */
+  name: string;
+  /** the most the sender could upload, in bytes */
+  size: number;
+  url: string;
+  expiresIn: number;
 }
 
 /** Confirms the backend accepted a message. It says nothing about the receiver. */
@@ -65,7 +100,12 @@ export const REQUEST_TIMEOUT_MS = 15_000;
 export type SyncOutcome = 'synced' | 'refused';
 
 /** Events that answer one frame this client sent. */
-type Reply = Extract<ServerEvent, { type: 'sent' | 'invited' | 'accepted' | 'removed' | 'contacts' }>;
+type Reply = Extract<
+  ServerEvent,
+  {
+    type: 'sent' | 'invited' | 'accepted' | 'removed' | 'contacts' | 'upload_link' | 'download_link' | 'file_acked';
+  }
+>;
 
 /** Call `init()` from tc-crypto before using this. */
 export class TcClient {
@@ -104,7 +144,7 @@ export class TcClient {
   // A message sent while we are connecting can arrive twice: live, and in the answer
   // to `fetch`. Listeners see each message once. Only the most recent ids are kept, so
   // this does not grow for as long as the app runs.
-  private delivered = new Set<string>();
+  private delivered = new RecentIds(REMEMBERED_IDS);
   // Ids acknowledged on the current connection. A message that comes again on a later
   // connection was not deleted — the acknowledgement was lost — so it is acknowledged again.
   private acknowledged = new Set<string>();
@@ -172,16 +212,72 @@ export class TcClient {
    * else is refused with `NotAContact` before anything is encrypted or sent (D20). The
    * backend refuses non-contacts too (`ServerError('not_a_contact')`, D19), but this
    * check does not depend on the backend being honest.
+   *
+   * With `file`, the message carries a file already uploaded — its id, key and check
+   * value — encrypted with the text, so only `to` can read them (D24).
    */
-  async send(to: DeviceId, text: string): Promise<SendReceipt> {
+  async send(to: DeviceId, text: string, file?: FileAttachment): Promise<SendReceipt> {
     if (!(await this.contacts.get(to))) throw new NotAContact(to);
     const action: ClientAction = {
       action: 'send',
       to,
-      ciphertext: encryptFor(this.identity, to, { v: 1, text }),
+      ciphertext: encryptFor(this.identity, to, { v: 1, text, ...(file && { file }) }),
     };
     const reply = await this.request(action, 'sent');
     return { messageId: reply.messageId };
+  }
+
+  /**
+   * Asks for a link to upload a file of at most `size` bytes for `to` — one contact, or
+   * several: the file is uploaded once, whoever gets it (D22, D24). Only for contacts in
+   * this device's contact book: anyone else is refused with `NotAContact` before anything
+   * is sent (D20); the backend refuses them too (`not_a_contact`, D19). Rejects with
+   * `ServerError('files_unavailable')` if the backend keeps no files.
+   *
+   * The file must be encrypted before it is uploaded (D23): the backend, and whoever holds
+   * the link, must only ever see ciphertext.
+   */
+  async uploadLink(to: DeviceId | DeviceId[], size: number): Promise<UploadLink> {
+    const receivers = [...new Set(Array.isArray(to) ? to : [to])];
+    for (const receiver of receivers) {
+      if (!(await this.contacts.get(receiver))) throw new NotAContact(receiver);
+    }
+    const reply = await this.request({ action: 'upload_link', to: receivers, size }, 'upload_link');
+    const same = reply.to.length === receivers.length && receivers.every((r) => reply.to.includes(r));
+    if (!same) throw new Error('the backend answered for someone else');
+    return { fileId: reply.fileId, to: reply.to, size: reply.size, url: reply.url, expiresIn: reply.expiresIn };
+  }
+
+  /**
+   * Tells the backend this device has file `fileId` — downloaded, verified, kept. It will
+   * get no download link for it again; once everyone it was sent to has said so, the file
+   * is deleted (D24). Send it as soon as the file is safe, as a message is acknowledged
+   * as soon as it is received (D9).
+   */
+  async acknowledgeFile(fileId: string): Promise<void> {
+    await this.request({ action: 'file_ack', fileId }, 'file_acked');
+  }
+
+  /**
+   * Asks for a link to download file `fileId`, sent to this device. Rejects with
+   * `ServerError('file_invalid')` if there is no such file for this device — unknown,
+   * expired, sent to someone else, or from someone no longer a contact — and with
+   * `NotAContact` if the backend says it is from a key this device never met (D20).
+   */
+  async downloadLink(fileId: string): Promise<DownloadLink> {
+    const reply = await this.request({ action: 'download_link', fileId }, 'download_link');
+    if (reply.fileId !== fileId) throw new Error('the backend answered for another file');
+    // Whatever the backend says, a file is only taken from someone met in person.
+    const sender = await this.contacts.get(reply.from);
+    if (!sender) throw new NotAContact(reply.from);
+    return {
+      fileId,
+      from: reply.from,
+      name: nameOf(sender),
+      size: reply.size,
+      url: reply.url,
+      expiresIn: reply.expiresIn,
+    };
   }
 
   /**
@@ -394,13 +490,16 @@ export class TcClient {
   }
 
   /**
-   * An error answers the oldest request it can be about: `not_a_contact` a send,
-   * `invitation_invalid` an invite or an accept, anything else whichever is first.
+   * An error answers the oldest request it can be about: `not_a_contact` a send or an
+   * upload link, `invitation_invalid` an invite or an accept, `file_invalid` a download
+   * link, `files_unavailable` either link; anything else whichever is first.
    */
   private fail(code: ErrorCode): void {
     const about: Partial<Record<ErrorCode, Array<Reply['type']>>> = {
-      not_a_contact: ['sent'],
+      not_a_contact: ['sent', 'upload_link'],
       invitation_invalid: ['invited', 'accepted'],
+      file_invalid: ['download_link'],
+      files_unavailable: ['upload_link', 'download_link'],
     };
     const kinds = about[code];
     const at = kinds ? this.pending.findIndex((waiting) => kinds.includes(waiting.expects)) : -1;
@@ -457,14 +556,6 @@ export class TcClient {
     this.socket?.send(JSON.stringify({ action: 'ack', messageId: id } satisfies ClientAction));
   }
 
-  private remember(id: string): void {
-    this.delivered.add(id);
-    if (this.delivered.size > REMEMBERED_IDS) {
-      // A Set keeps insertion order, so the first one is the oldest.
-      this.delivered.delete(this.delivered.values().next().value!);
-    }
-  }
-
   private async handle(event: ServerEvent): Promise<void> {
     switch (event.type) {
       case 'message': {
@@ -479,15 +570,22 @@ export class TcClient {
         // comes again on the next fetch.
         const sender = await this.contacts.get(from);
         if (!sender) return;
-        let text: string;
+        let payload: { text: string; file?: FileAttachment };
         try {
-          text = decryptFrom(this.identity, from, ciphertext).text;
+          payload = decryptFrom(this.identity, from, ciphertext);
         } catch {
           return; // not for us, or not from who it claims: drop it
         }
         if (this.messageListeners.length === 0) return; // nobody to give it to: keep it
-        this.remember(id);
-        for (const listener of this.messageListeners) listener({ id, from, name: nameOf(sender), text });
+        this.delivered.add(id);
+        const message: IncomingMessage = {
+          id,
+          from,
+          name: nameOf(sender),
+          text: payload.text,
+          ...(payload.file && { file: payload.file }),
+        };
+        for (const listener of this.messageListeners) listener(message);
         // The app has it now, so the backend deletes it (D9): from here on it exists only
         // in this app's memory. If the connection is already gone, it comes again next time.
         this.acknowledge(id);
@@ -498,6 +596,9 @@ export class TcClient {
       case 'accepted':
       case 'removed':
       case 'contacts':
+      case 'upload_link':
+      case 'download_link':
+      case 'file_acked':
         this.reply(event);
         return;
       case 'contact_removed':

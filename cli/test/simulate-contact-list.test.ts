@@ -12,7 +12,7 @@ import { DynamoStore } from '../../ws-backend/lambdas/src/adapters/dynamodb-stor
 import type { ContactStore, Store } from '../../ws-backend/lambdas/src/core/ports';
 import { FakeDynamoDB } from '../../ws-backend/lambdas/test/fake-dynamodb';
 import { Profiles } from '../src/profile';
-import { simulate, type SimulationResult } from '../src/simulation';
+import { simulate, type SimulationResult } from '../src/simulate-contact-list';
 
 interface Backend {
   store?: Store & ContactStore;
@@ -31,7 +31,7 @@ const backends: Array<[string, () => Backend]> = [
   ],
 ];
 
-describe.each(backends)('npm run simulation, with the server %s', (_name, backend) => {
+describe.each(backends)('npm run simulate-contact-list, with the server %s', (_name, backend) => {
   let server: LocalServer<Store & ContactStore>;
   let table: FakeDynamoDB | undefined;
   let dir: string;

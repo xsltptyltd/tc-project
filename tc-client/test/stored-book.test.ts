@@ -1,6 +1,6 @@
 // The phone's contact book, on a Map instead of the platform's secure storage.
 import { describe, expect, it } from 'vitest';
-import { PIECE_CHARS, storedContactBook, type KeyValueStorage } from '../src/stored-book';
+import { PIECE_CHARS, storedContactBook, type KeyValueStorage } from '../src';
 
 function memoryStorage() {
   const values = new Map<string, string>();

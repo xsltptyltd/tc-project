@@ -115,7 +115,8 @@ describe('a local profile', () => {
     expect(await list.remove(b1)).toBe(true);
     expect(await list.remove(b1)).toBe(false); // gone already
     expect(profiles.load('alice').contacts?.map((c) => c.label)).toEqual(['BB2', 'BB3']);
-    expect(JSON.stringify(profiles.load('alice'))).not.toContain('Sam');
+    // As a stored value, quoted: the keys in the file are random, and one may contain "Sam".
+    expect(JSON.stringify(profiles.load('alice'))).not.toContain('"Sam"');
     expect((await list.addMet({ deviceId: generateIdentity().deviceId, initials: 'BB' })).label).toBe('BB'); // free again
   });
 

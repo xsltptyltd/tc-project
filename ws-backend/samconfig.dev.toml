@@ -8,6 +8,7 @@ parameter_overrides = """\
     Project=\"tc\" \
     Stage=\"dev\" \
     DbVersion=\"v1\" \
+    FilesBucket=\"tc-dev-files-v1\" \
 """
 
 [default.deploy.parameters]

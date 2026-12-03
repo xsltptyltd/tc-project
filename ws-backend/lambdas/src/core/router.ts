@@ -1,5 +1,6 @@
 import { ClientActionSchema, type DeviceId, type Envelope } from 'tc-protocol';
 import { listContacts, removeContact } from './contacts';
+import { downloadLink, fileAck, uploadLink } from './file-transfers';
 import { accept, invite } from './invitations';
 import type { Deps } from './ports';
 
@@ -52,6 +53,16 @@ export async function onMessage(deps: Deps, connectionId: string, body: string):
       return;
     case 'contacts':
       await listContacts(deps, connectionId, connection.deviceId);
+      return;
+    case 'upload_link':
+      await uploadLink(deps, connectionId, connection.deviceId, action);
+      return;
+    case 'download_link':
+      await downloadLink(deps, connectionId, connection.deviceId, action.fileId);
+      return;
+    case 'file_ack':
+      // The receiver comes from the connection: nobody releases someone else's grant.
+      await fileAck(deps, connectionId, connection.deviceId, action.fileId);
       return;
   }
 }

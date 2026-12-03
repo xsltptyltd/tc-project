@@ -60,3 +60,9 @@ Written against the standard `WebSocket` interface (Node 22+, browsers, React Na
 it has no runtime dependency beyond `tc-crypto` and `tc-protocol`.
 
 `test/e2e.test.ts` runs two clients against the local server from `ws-backend`.
+
+`storedContactBook(storage)` (`src/stored-book.ts`) is a `ContactBook` kept in any small
+key-value storage: the phone's secure storage in the app (`mobile-app/src/contact-book.ts`
+gives it the platform's), a `Map` in tests. Values are kept small, a long list in pieces,
+and a write cut short leaves the old list whole. It is here, not in the app, because none
+of it depends on the platform — so it is tested without a phone, or the app's install.

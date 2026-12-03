@@ -10,6 +10,34 @@ export interface Connection {
   connectedAt: number;
 }
 
+/**
+ * A file `from` is sending, once, to everyone in `to` (D22, D24): what the backend knows
+ * of it. Not its content, which is encrypted and kept by a `FileStorage`, nor its name or
+ * type, nor its key: those travel in messages.
+ */
+export interface FileRecord {
+  fileId: string;
+  from: DeviceId;
+  /** every receiver, each with a grant of its own until it has the file */
+  to: DeviceId[];
+  /** the most the upload link takes, in bytes */
+  size: number;
+  /** epoch seconds; nobody can upload or download it from then on */
+  expiresAt: number;
+}
+
+/**
+ * One receiver's right to download a file (D24) — what a message's own copy is to a
+ * message: it goes when that receiver has the file, while the others keep theirs.
+ */
+export interface FileGrant {
+  fileId: string;
+  from: DeviceId;
+  to: DeviceId;
+  size: number;
+  expiresAt: number;
+}
+
 export interface Store {
   putConnection(connection: Connection): Promise<void>;
   deleteConnection(connectionId: string): Promise<void>;
@@ -44,6 +72,29 @@ export interface Store {
    * what happens to them when the two stop being contacts (D5).
    */
   deleteMessagesBetween(a: DeviceId, b: DeviceId): Promise<void>;
+  /**
+   * Records a file being sent, with a grant for each receiver, all at once (D22, D24).
+   * File ids are random: one is never recorded twice.
+   */
+  putFile(file: FileRecord): Promise<void>;
+  /**
+   * `to`'s grant for file `fileId`, if it still has one and the file has `expiresAt > now`;
+   * otherwise undefined. Found only by its own receiver, as a message is only deleted by
+   * its receiver (D9).
+   */
+  getFile(to: DeviceId, fileId: string, now: number): Promise<FileGrant | undefined>;
+  /**
+   * Ends `to`'s grant for file `fileId`, if it has one. Resolves true if that was the last
+   * grant — nobody is left waiting for the file, which is forgotten, and its bytes can be
+   * deleted; false otherwise, including when `to` had no grant.
+   */
+  releaseFile(to: DeviceId, fileId: string): Promise<boolean>;
+  /**
+   * Ends every grant between `a` and `b`, in both directions: what happens to their files
+   * when the two stop being contacts (D5). Resolves the ids of the files nobody is left
+   * waiting for.
+   */
+  releaseFilesBetween(a: DeviceId, b: DeviceId): Promise<string[]>;
 }
 
 /**
@@ -93,6 +144,48 @@ export interface ContactStore {
   removeContact(a: DeviceId, b: DeviceId): Promise<void>;
 }
 
+/** A signed link to one file. Anyone holding it can use it, until it expires. */
+export interface FileLink {
+  url: string;
+  /** epoch seconds; the link is refused from then on */
+  expiresAt: number;
+}
+
+/**
+ * Where files go: encrypted media, as opaque bytes. Files are encrypted on the sending
+ * device, so the storage only ever holds ciphertext it cannot read (D22). Devices never
+ * send a file through the websocket: the backend hands them signed, expiring links, and
+ * they upload and download over plain HTTP — straight to S3 on AWS, or to the local
+ * server in development. Kept apart from `Store` and `ContactStore`: files are not in
+ * the table.
+ *
+ * A file id is 32 random bytes, base64url (`newFileId()` in `core/files.ts`); anything
+ * else is refused with a RangeError, as are lifetimes and sizes out of range.
+ */
+export interface FileStorage {
+  /**
+   * A link to upload file `fileId` with an HTTP PUT of its bytes as the body, declaring
+   * its length, for `expiresInSeconds` (1 s to 24 hours). Only a body of exactly `size`
+   * bytes is taken; any other is refused and nothing is stored. Exactly, not at most:
+   * that is what a presigned S3 PUT can enforce — the length is part of its signature —
+   * and a device knows the size of what it encrypted (D25). An upload replaces anything
+   * already stored under that id.
+   */
+  createUploadLink(fileId: string, options: { size: number; expiresInSeconds: number }): Promise<FileLink>;
+  /**
+   * A link to download file `fileId` with an HTTP GET, for `expiresInSeconds` (1 s to 24
+   * hours). The file need not exist yet: the link can be made before the upload, and
+   * answers 404 until then.
+   */
+  createDownloadLink(fileId: string, options: { expiresInSeconds: number }): Promise<FileLink>;
+  /**
+   * Deletes file `fileId`; its download links answer 404 from then on. Deleting a file
+   * that does not exist does nothing. An upload link still within its lifetime can
+   * store it again.
+   */
+  deleteFile(fileId: string): Promise<void>;
+}
+
 export interface Transport {
   /** Resolves false when the connection no longer exists. */
   post(connectionId: string, event: ServerEvent): Promise<boolean>;
@@ -115,4 +208,15 @@ export interface Deps {
    * never more than INVITATION_TTL_MAX_SECONDS.
    */
   invitationTtlSeconds: number;
+  /**
+   * Where files are kept, and what makes their links (D22). Without it, a backend has no
+   * files, and asking for a link is answered `files_unavailable`.
+   */
+  files?: FileStorage;
+  /**
+   * How long a file link lasts: FILE_LINK_TTL_SECONDS (2 minutes) by default, never more
+   * than FILE_LINK_TTL_MAX_SECONDS, and never past the file's own end. The file itself
+   * lasts `messageTtlSeconds`, like the message it is sent with (D24).
+   */
+  fileLinkTtlSeconds: number;
 }

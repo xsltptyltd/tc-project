@@ -29,8 +29,8 @@ src/MeetScreen.tsx      show a code / use a code
 src/ChatScreen.tsx      one conversation
 src/SettingsScreen.tsx  initials, server
 src/room.ts             the room, as a Proximity
-src/contact-book.ts     the contact book in secure storage
-src/stored-book.ts      how it is laid out there (tested: test/stored-book.test.ts)
+src/contact-book.ts     the contact book in secure storage — laid out there by tc-client's
+                        storedContactBook, tested in tc-client (no phone, no Expo needed)
 src/identity.ts         create / load the identity (secure storage)
 src/settings.ts         remembered server address, initials and room
 ```

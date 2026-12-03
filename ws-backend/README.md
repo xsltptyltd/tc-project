@@ -6,10 +6,13 @@ The websocket backend: an AWS SAM application (`template.yaml`) whose logic live
 ```
 lambdas/
   src/core/       the logic — auth, connections, router. No AWS imports.
-  src/core/ports.ts   what the logic needs: Store, ContactStore, Transport, clock, id generator
+  src/core/ports.ts   what the logic needs: Store, ContactStore, FileStorage, Transport,
+                      clock, id generator
   src/adapters/   implementations of the ports: in-memory, and AWS (DynamoDB store +
                   API Gateway transport; written, never deployed). Any Store must filter
                   expired messages on read (D8). Table layout: DECISIONS D16.
+                  Files: on S3 (s3-file-storage.ts), or the local filesystem
+                  (local-file-storage.ts).
   src/handlers/   Lambda entry points, one per route; thin wrappers around core
   local/          a websocket server running the same core in memory
   test/
@@ -19,7 +22,7 @@ lambdas/
 |---|---|---|
 | authorizer on `$connect` | `authorizer` | works: verifies the signed connection proof |
 | `$connect` / `$disconnect` | `connect` / `disconnect` | written, including the AWS adapters; never run in Lambda |
-| `$default` | `router` | `send` (only between contacts), `fetch`, `ack`, `unsend`, `invite`, `accept`, `remove` and `contacts` work |
+| `$default` | `router` | `send` (only between contacts), `fetch`, `ack`, `unsend`, `invite`, `accept`, `remove`, `contacts`, `upload_link`, `download_link` and `file_ack` work — files on S3 (`FILES_BUCKET`), tested on a local S3 |
 
 The sender of a message is told only that it was accepted (`design/DECISIONS.md` D14).
 
@@ -53,6 +56,65 @@ accepting one is a single transaction. To run the local server on the DynamoDB s
 ```
 TC_STORE=dynamodb npm run dev:server
 ```
+
+## Files
+
+Files never go through the websocket (`design/DECISIONS.md` D22). A device asks over
+it for a link — `upload_link` to send contacts a file of a given size, `download_link`
+for a file sent to it — and the backend makes one through `FileStorage`: signed,
+expiring, to PUT or GET over plain HTTP. On AWS, S3 presigned URLs, in the bucket
+`FILES_BUCKET` names (`infra/s3`, D25); in development the local server, which answers
+them on its own port under `/files/` and keeps the files in `TC_FILES` (default
+`./.tc-files`) — or a local S3. Files arrive encrypted; the storage only ever holds
+ciphertext. An upload link takes exactly the size it was made for: a presigned S3 PUT
+signs the length.
+
+Only between contacts, and a file uploaded once can go to several (D24): each receiver
+has a grant of its own, until it says it has the file (`file_ack`) — then it gets no
+link for it again, while the others still can. After the last, the file is deleted at
+once; otherwise it lasts as long as a message, 24 hours, then the sweeper deletes its
+bytes. Links last 2 minutes: `FILE_LINK_TTL_SECONDS=300 npm run dev:server` gives five
+(the most). Between CLI profiles, see `cli/README.md` (`send-file`, and `chat` receiving
+files); `npm run simulate-file-exchange` sends files between five people, one offline.
+
+The storage alone — no devices, no contacts — can be tried with `file-links`, which
+signs links itself with the key in `TC_FILES/.signing-key`, as a Lambda presigns S3
+links without asking S3 (the server must use the same `TC_FILES`):
+
+```
+npm run file-links -- --size $(wc -c < ./test.png)   # a new file id, its upload and download links
+curl -fT ./test.png '<upload link>'                   # quoted: the links have & in them
+curl -fo ./output '<download link>'
+npm run file-links -- --delete <file id>
+```
+
+An expired or altered link is refused with 403; an upload of another size with 413 or
+400, one that does not say its size with 411; a download of a file that is not there is
+404.
+
+### Files on S3, locally
+
+The S3 FileStorage the Lambdas use, against a local S3 — S3Proxy, which checks signatures,
+expiry, method and length as S3 does (D25). It needs Java 17 or later:
+
+```
+npm run s3:download                                   # once: the S3Proxy jar, checked against its hash
+npm run dev:s3                                        # terminal 1: a local S3 on 127.0.0.1:9000
+TC_S3_ENDPOINT=http://127.0.0.1:9000 npm run dev:server   # terminal 2: files there, bucket tc-local-files
+npm run simulate-file-exchange                        # terminal 3, or the CLI: cli/README.md
+```
+
+The links then point at the local S3; the server answers none of them. Everything is in
+memory: stop it, and the files are gone. There is no lifecycle rule locally — files are
+still deleted once their last receiver has them.
+
+Every `FileStorage` passes the same contract (`test/file-storage-contract.ts`), written
+against the interface and HTTP only: the local one in `npm test`
+(`file-storage-contract.test.ts`), the S3 one on a local S3 in `npm run test:s3`
+(`file-storage-contract.s3.test.ts`), which starts S3Proxy itself and fails, saying
+what is missing, without the jar or Java. `test/s3-file-storage.test.ts` reads the S3
+links themselves, with no server — what their signature covers, and no checksum — and
+runs in `npm test`.
 
 Expired messages are never delivered and are deleted: by a sweeper every second on the
 local server, by the table's TTL on DynamoDB (`design/DECISIONS.md` D8).

@@ -52,7 +52,7 @@ as soon as the invitation is accepted (D19).
 - The implementation is TweetNaCl, plain JavaScript with no native module, so the same code
   runs in Node, on Android and on iOS. A test checks its output against libsodium, so a
   libsodium-based client stays compatible.
-- Media (later) will use a random key per file, the key travelling inside a normal message.
+- Files use a random key per file, the key travelling inside a normal message (D23).
 
 Implemented in `tc-crypto`.
 
@@ -267,6 +267,8 @@ on `ttl`). The layout follows the access patterns, not the other way round:
 | message | `DEVICE#<to>` | `MSG#<id>` |
 | contact, one per side | `DEVICE#<owner>` | `CONTACT#<other>` |
 | invitation | `INVITATION#<tokenId>` | `INVITATION` |
+| file being sent (D22) | `FILE#<fileId>` | `FILE` |
+| a receiver's grant for it (D24) | `DEVICE#<to>` | `FILE#<fileId>` |
 
 A message item also holds the envelope's fields, `ttl`, and `delivered: true` once it has
 been handed to its receiver (D17).
@@ -491,7 +493,7 @@ which would then read every message and pass it on.
   aliases (D13), it never leaves the device.
 - **Removing a contact** takes it out of both devices' books (D21). The backend can make
   a device drop a contact, never add one.
-- **Trying it with many people:** `npm run simulation` has twenty profiles meet at random
+- **Trying it with many people:** `npm run simulate-contact-list` has twenty profiles meet at random
   through the real exchange, so lists have numbered labels and aliases (`cli/README.md`).
 
 ## D21 — Removing a contact reaches both lists
@@ -552,3 +554,293 @@ Either person can end a contact, for both (D5). Since each device keeps its own 
   device with one contact drops it the next time it connects, one with several keeps its
   list (above) but is refused when it writes, until the two meet again. On AWS the table
   keeps them.
+
+## D22 — Files go by signed, expiring links, never through the backend
+
+A file (media, later) is encrypted on the sending device, so only the two people can
+read it (D23: a random key per file, travelling inside a normal message). The
+backend stores opaque ciphertext, and never carries it: websocket frames and Lambda
+payloads are small, and S3 can take the bytes directly. Instead the backend hands out
+links, and the device uses them over plain HTTP:
+
+- **an upload link** — PUT the file's bytes, at most a given size;
+- **a download link** — GET them.
+
+Both are signed and expire, like S3 presigned URLs: anyone holding a link can use it until
+then, and nobody can change what it allows. A download link gives only ciphertext.
+
+**Asking for the links: two frames, like `invite` and `accept`.** Only between contacts.
+
+1. **The sender asks** `upload_link` with its receivers — one, or up to 50 for one
+   upload (D24) — and the file's size. The backend refuses the whole request if any is
+   not a contact (`not_a_contact`, D19); otherwise it chooses a file id, records the
+   file — sender (from the connection), receivers, size, expiry — and answers with the
+   id and a link taking at most that many bytes.
+2. **The id reaches each receiver** inside an ordinary encrypted message, with the
+   file's key (D23, D24). The backend never sees it there.
+3. **A receiver asks** `download_link` with the id. Only a device the file was sent to
+   can have a link, only while the sender is still its contact, only until it has said
+   it has the file (D24), and only until the file expires; anything else is
+   `file_invalid`, without saying which. The answer says who sent it and its size.
+
+- **A file lasts as long as a message may wait** — 24 hours (`MESSAGE_TTL_SECONDS`, D8)
+  from its upload link — so a receiver who is offline still gets it; sooner, once every
+  receiver has it (D24).
+- **A link lasts 2 minutes** (`FILE_LINK_TTL_SECONDS`), never past its file: a link is
+  a bearer secret that cannot be taken back once handed out. A setting of the backend,
+  from 1 second to 5 minutes (`FILE_LINK_TTL_SECONDS=300 npm run dev:server`).
+- **Each device checks its own book too** (D20): it asks for no upload link to a key it
+  did not meet in person, and takes no file from one, whatever the backend says.
+- **Nobody is told** (D14): the receiver learns of a file only by being given its id;
+  the sender never learns whether it was downloaded.
+- **Removing a contact ends its files:** each one's grants for the other's files end
+  (D24), and a file nobody else is waiting for is deleted at once.
+- **Where it is kept:** the file by its id, and a grant per receiver in that receiver's
+  partition (D16, D24), so a lookup can only find the asker's own; the bytes in
+  `FileStorage`.
+
+- **One port, `FileStorage`** (`ws-backend/lambdas/src/core/ports.ts`), beside `Store` and
+  `ContactStore`: make an upload link, make a download link, delete a file. Files are not
+  in the table. Every implementation passes the same tests, which use only the interface
+  and HTTP (`test/file-storage-contract.test.ts`).
+- **File ids** are 32 random bytes, base64url, chosen by the backend (`newFileId()`).
+  Anything else is refused before it becomes a path or a key.
+- **Lifetimes** of links: 1 second to 24 hours — nothing about a message outlives it
+  (D8). Sizes: 1 byte to 5 GiB, S3's limit for a single PUT.
+- **Refusals:** 403 for a link that is not signed right or has expired, whether or not
+  the file exists; 404 for a file that is not there (on S3, only if the signer may list
+  the bucket — otherwise S3 answers 403); any other size, or none declared, refused and
+  nothing stored.
+- **Deleting** a file makes every download link answer 404. An upload link still within
+  its lifetime can store it again, as on S3.
+
+**Local: `TC_FILES`** (default `./.tc-files`, git-ignored). Files are kept one per id,
+written aside and renamed when complete, so a refused or interrupted upload leaves
+nothing. Links are signed with HMAC-SHA256 — over method, path, expiry and size —
+with a key made on first use in `TC_FILES/.signing-key`. The dev server answers them on
+its own port under `/files/`, over HTTP: one Node server takes both websocket upgrades
+and plain requests. `npm run file-links` makes links with the same key, as a Lambda
+presigns S3 links without asking S3.
+
+**AWS: S3 presigned URLs** (D25). No server of ours is in the path of the bytes, so none
+needs to be added for HTTP: devices talk to S3. Only making the links is ours — a
+websocket frame, in the Router Lambda.
+
+**An upload is exactly its size**, not at most: a presigned PUT can only sign an exact
+`Content-Length`. The device knows the size, since it encrypts first (D23). Chosen over a
+presigned POST with a `content-length-range` policy — a true maximum, but a form upload
+instead of a PUT, and a link that is a URL plus fields — and over checking after the
+fact, which leaves S3 holding an oversized file until then. The local storage holds
+uploads to the same rule.
+
+**Deleted once everyone has it (D24), or after expiry.** Expiry works like messages'
+(D8), two mechanisms: nothing is handed out past expiry, exactly — the grant is checked
+on read, and the links end with the file — and the bytes are deleted in the background.
+Locally, the server's sweeper deletes a file once its upload is a lifetime old: never
+before it expires, at most a lifetime after. On S3, a lifecycle rule does the same by age,
+in whole days (`infra/s3`). The records go with DynamoDB's TTL, or the memory sweeper.
+
+**Not built:** taking back a file not yet received, as a message can be (D17).
+
+## D23 — A file is encrypted with a key of its own, in pieces, with a check value
+
+Not with the device keys, as messages are (D2). Sending a message to many is cheap: one
+small encryption for each. A file is large, and in a group it would be encrypted again
+for every member. So a file is encrypted once, with a new random key, and that key goes
+to each receiver in an ordinary encrypted message.
+
+1. The sender makes a random key and encrypts the file with it.
+2. It asks for an upload link (D22), for the encrypted size.
+3. It uploads the encrypted file.
+4. It sends the receiver an ordinary encrypted message carrying the file id, the key,
+   the check value, and what else it wants to say: size, name.
+5. The receiver gets the message and decrypts it, as any other.
+6. It asks for a download link, downloads, verifies and decrypts.
+
+**The format** (`tc-crypto/src/file.ts`): a header — `TCF1` and a random 16-byte nonce
+prefix — then the file in pieces of 64 KiB, each sealed with NaCl's `secretbox`
+(XSalsa20-Poly1305, libsodium's `crypto_secretbox_easy`), the last piece holding what is
+left (0 to 64 KiB). A piece's nonce is the prefix, the piece's number and a flag saying
+whether it is the last: the STREAM construction (Hoang, Reyhanitabar, Rogaway, Vizár,
+2015). So each piece is checked as it arrives, and a piece altered, moved, repeated,
+dropped or cut short does not open — nor does a file cut at a piece's end, whose new
+last piece was sealed as not the last. The key is 32 random bytes, for one file only.
+
+**The check value** is for what the pieces cannot catch. Anyone with the key can seal
+pieces that open with it: the receiver, and in a group every member. The pieces alone
+do not say which file the sender encrypted. The check value does: a SHA-512 chain over
+the encrypted file — H₀ over the header, then one link per sealed piece, keeping the
+first 32 bytes. It travels in the sender's own message, which only the sender could have
+written, so a file swapped by anyone holding the key is refused. A chain rather than one
+hash, because TweetNaCl's SHA-512 takes its input whole; one link per piece keeps memory
+flat. Two encrypted files with the same check would need a SHA-512 collision.
+
+- **Never whole in memory.** Encrypting and decrypting read and write a piece at a time
+  — measured: a 170 MiB file through both with the heap capped at 48 MiB, 14 MiB used.
+- **Nothing unverified is kept.** Each piece is passed on once it opens, but the check
+  is only known at the end, before the last piece is passed on. Until decryption
+  finishes, what was passed on is not the file: the CLI writes it aside and keeps it
+  only if everything verified, never over an existing file.
+- **Refusals say roughly what happened**, never more than can be known: a piece that does
+  not open (altered, moved, cut, or another key — these cannot be told apart), a check
+  that does not match, or not an encrypted file at all.
+- **Plain NaCl, so libsodium can read it.** `test/libsodium-compat.test.ts` opens a file
+  with libsodium alone, and decrypts one libsodium made.
+- **Speed.** TweetNaCl is pure JavaScript (D2): about 11 MiB/s each way on the
+  development sandbox, a machine about ten times slower than a laptop. Phones without a
+  JIT will be slower for large files. The format is libsodium's primitives, so a native
+  libsodium could take over on the phone without changing a single file.
+
+**What the server learns:** the encrypted size, which is the file's size plus 16 bytes
+per 64 KiB and 20 — so roughly how big the file is. Names, types and keys only ever
+travel inside messages. Padding files to hide their size is not done.
+
+**From the terminal:** `cli send-file` does the six steps, and `cli chat` receives files
+by itself (D24). By hand, `cli encrypt-file <file>` prints the key and the check value,
+and `cli decrypt-file --key <key> --check <check> <file>` refuses anything that does not
+verify. `npm run simulate-file-exchange` runs the six steps between five people, and
+shows a file altered on the way, another file made with the same key, and a wrong key
+all refused.
+
+Step 4 is part of the message format: the message's payload carries the file (D24).
+
+## D24 — A shared file goes for each receiver when it has it, and for all after the last
+
+A message is copied per receiver: each receiver's copy is deleted when that receiver
+acknowledges it (D9). A file is stored once, however many receive it (D23): it cannot
+be deleted when the first receiver has it, while others — in a group, or offline — still
+have not. Yet someone who has it should not be able to download it again.
+
+**A grant per receiver.** When a file is sent, the backend records the file and, for
+each receiver, a grant: that receiver's right to download it — what a message's own
+copy is to a message. The bytes stay where they are; each receiver's access is its own.
+
+1. A receiver that has the file — downloaded, verified, decrypted, kept — says so:
+   `file_ack`, the counterpart of a message's `ack`. Its grant is deleted: from then on
+   it is given no download link for that file, like anyone it was never sent to.
+2. The others keep their grants, and download it when they come — until it expires,
+   24 hours at most, the longest a message may wait (D8).
+3. When the last grant goes, the file goes: the record, and the bytes, at once — not at
+   expiry. A link still unexpired then finds nothing (404).
+
+- **What cannot be taken back: a link already handed out.** A presigned URL cannot be
+  cancelled on S3, so a receiver that asked for a link just before acknowledging can use
+  it until it expires. That is why links are short — 2 minutes — while files are not:
+  the link's lifetime bounds that window. After the last receiver, the bytes are gone,
+  and no link finds anything.
+- **What stays, for those waiting, is ciphertext** under a random id. Without the key,
+  which only ever travelled in messages, and without a grant, which is what a link is
+  given for, the bytes are of no use to anyone.
+- **The file travels in the message.** A message's payload can carry a file: its id, key,
+  check value, size, and a name and type (`FileAttachmentSchema`, `tc-protocol`). The
+  message itself behaves exactly as before — stored while the receiver is offline,
+  fetched when it connects, deleted when acknowledged; the file waits on its own grant.
+  A client that does not know files ignores the attachment and shows the text.
+- **Acknowledged when kept, not when read.** A message is acknowledged as soon as the
+  app has it (D9); its file only once it is downloaded, verified and kept — a file that
+  does not verify is not acknowledged. The cost, accepted for now: if the app closes
+  between the two, the message — and with it the key — is gone, and the file with it;
+  it expires unread. Acknowledging a message that carries a file only once the file is
+  kept would fix it, at the price of a message coming twice if the app fails mid-way.
+- **One upload, several receivers.** `upload_link` takes up to 50 receivers, all
+  contacts; the sender sends each the key in a message of its own — cheap, the file is
+  not encrypted again. Groups (later) use the same.
+- **Removing a contact** ends each one's grants for the other's files; a file nobody
+  else is waiting for is deleted at once (D5).
+- **Nobody is told** (D14): the sender never learns who has the file; the answer to
+  `file_ack` is the same whatever there was to release.
+- **On DynamoDB:** the file at `FILE#<id>`, naming its receivers; a grant per receiver
+  at `DEVICE#<to>`, `FILE#<id>` — written in one transaction. Releasing deletes the
+  receiver's own grant first, then looks for the others': of two receivers releasing at
+  once, whichever deletes last always sees that nobody is left. Both may, and the bytes
+  are then deleted twice — harmless; what cannot happen is that neither does.
+
+**From the terminal:** `cli send-file alice --to BB --to CD ./photo.png` encrypts once,
+uploads once, and sends each a message carrying the file; `cli chat` saves the files it
+receives in `.tc/received/<name>/`, then acknowledges them. `npm run
+simulate-file-exchange` keeps one person offline while files are sent to her, and
+follows one shared file from upload to deletion.
+
+**Not built:** the phone app showing and saving files (it shows the text of a message
+with a file, and nothing of the file); taking back a file not yet received (D17).
+
+
+## D25 — Files on S3: one presigned PUT of an exact size, no multipart
+
+`S3FileStorage` (`ws-backend/lambdas/src/adapters/s3-file-storage.ts`) is the
+`FileStorage` of a deployment: files are objects `files/<fileId>` in one private bucket,
+and the links are S3 presigned URLs.
+
+- **An upload link** is a presigned `PutObject` with the `Content-Length` in its
+  signature: S3 takes exactly that many bytes, and refuses any other length (D22). A
+  device knows the size — it encrypted first (D23) — and any HTTP client can use it:
+  `curl -T` sets the length by itself.
+- **A download link** is a presigned `GetObject`. **Deleting** is `DeleteObject`, which
+  succeeds whether or not the object is there, as the contract asks.
+- **Making a link asks nothing of S3.** It is a signature made in the Lambda with its
+  role's credentials, so a link can do what the role can, and no more: put, get and
+  delete under `files/` (`template.yaml`). The role may also list the bucket, without
+  which S3 answers 403 for a file that is not there instead of 404. A link signed with
+  temporary credentials stops working when they expire, whatever its own expiry says;
+  Lambda credentials last far longer than a link's 2 minutes.
+- **No checksum in the link.** Since early 2025 the AWS SDK signs a CRC32 checksum of the
+  request's body into a presigned `PutObject` by default — of an empty body, when the
+  link is made — and S3 then refuses every real upload for not matching it. The client
+  is made with `requestChecksumCalculation: 'WHEN_REQUIRED'`, and a test reads the link
+  to be sure. Integrity is the check value's job (D23).
+- **Signed as of the storage's clock,** like the local storage's links, so `expiresAt`
+  is when S3 will refuse them.
+- **The bucket** (`infra/s3`): public access blocked, encrypted at rest, no versioning —
+  with it, a deleted file would live on as an older version, and D24's "deleted once
+  everyone has it" would be false — and a lifecycle rule deleting `files/` after a day,
+  for files whose receivers never all had them. Bucket names are global: the name is a
+  parameter of the SAM template (`FilesBucket`), never with an account id in it.
+
+**Tested against a local S3 that checks what S3 checks.** The contract that the local
+storage passes (`test/file-storage-contract.test.ts`) runs on S3 too, against S3Proxy — a
+Java server speaking the S3 API, with authentication on, everything in memory
+(`local/s3proxy.ts`). Of the local S3s tried, it is the one that refuses a link with a
+wrong signature, an edited query, the wrong method, an expired date or the wrong length.
+s3rver accepts a wrong signature; moto does too, and with its authentication on, fails on
+any presigned URL. Its jar comes from Maven Central, pinned by its
+SHA-256: `npm run s3:download`, once; Java 17 or later runs it. The tests that start it
+are `*.s3.test.ts`, run by `npm run test:s3` — not by `npm test`, which starts no other
+process — and fail, saying what is missing, without it.
+
+- **Time is real in the contract,** since S3 checks expiry against its own clock: a link
+  made "a minute ago" is signed with the clock set back. Expiry to the second is tested
+  on the local storage, whose clock a test can hold.
+- **What no server is needed for** is tested without one: the links' shape, their signed
+  length, no checksum, the signing date (`test/s3-file-storage.test.ts`).
+- **The whole system** runs on it too: `npm run simulate-file-exchange` against a server
+  with `TC_S3_ENDPOINT` — shared files, an offline receiver, nine refusals, and an empty
+  bucket at the end; so does its test.
+- **What this does not prove:** AWS itself — IAM, host-named buckets, the lifecycle rule.
+  The template and the bucket are written, not deployed; nothing here has run on AWS.
+
+**No multipart upload, and why.** S3's multipart upload sends one object as parts — 5 MiB
+to 5 GiB each, up to 10,000 — each its own request, then joins them. With presigned URLs,
+the backend starts the upload, presigns a URL per part, and completes the upload once the
+device reports every part's ETag. It plays no part here:
+
+- **Every file fits in one PUT.** A file is at most 5 GiB (`FILE_MAX_BYTES`), S3's limit
+  for a single PUT — chosen so, in D22.
+- **One PUT is one link, with its size enforced.** Multipart needs a link per part, each
+  with its own length, an upload id the backend keeps, a new frame for the device to say
+  it is done (with the parts' ETags) so the backend can complete it, and a lifecycle rule
+  to abort the ones left half done — which are invisible, and billed.
+- **Streaming does not need it.** The device encrypts as it reads, straight into the one
+  PUT, whose length is known beforehand (`encryptedFileSize`). Parts would have nothing to
+  do with the pieces of D23: those are sealed for integrity, whatever carries them.
+- **Most chat files are smaller than one part's minimum,** 5 MiB: a photo would be one part.
+
+What would make it worth having: **large files over mobile networks.** A single PUT that
+fails at 90% starts again from nothing; with parts, only the part that failed is sent
+again, and parts can go side by side. And files over 5 GiB. Nothing here stands in its
+way: the encrypted size is known before anything is sent, so a link per part can sign
+each part's length; a part is a byte range of the encrypted file, and the check value
+covers the file however it travels. Sending a part again means having its bytes again —
+keeping the encrypted file until the upload completes, or encrypting the range again with
+the same key and nonce prefix, which gives the same bytes. Downloads need none of it: a
+presigned GET takes a `Range` header (tried on S3Proxy: 206, the rest of the file), so a
+download can resume where it stopped.

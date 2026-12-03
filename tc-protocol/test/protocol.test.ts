@@ -1,5 +1,16 @@
 import { describe, expect, it } from 'vitest';
-import { ClientActionSchema, formatAuthToken, InitialsSchema, parseAuthToken } from '../src';
+import {
+  ClientActionSchema,
+  FILE_LINK_TTL_MAX_SECONDS,
+  FILE_LINK_TTL_SECONDS,
+  FILE_MAX_BYTES,
+  FILE_MAX_RECEIVERS,
+  PayloadSchema,
+  formatAuthToken,
+  InitialsSchema,
+  MESSAGE_TTL_SECONDS,
+  parseAuthToken,
+} from '../src';
 
 const deviceId = 'A'.repeat(43);
 const sig = 'b'.repeat(86);
@@ -45,6 +56,65 @@ describe('ClientActionSchema', () => {
     ['accept without a MAC', { action: 'accept', tokenId, inviter: deviceId, initials: 'BB' }],
     ['accept with a bad inviter', { action: 'accept', tokenId, inviter: 'short', initials: 'BB', mac }],
     ['accept with bad initials', { action: 'accept', tokenId, inviter: deviceId, initials: 'B2', mac }],
+  ])('rejects %s', (_label, frame) => {
+    expect(ClientActionSchema.safeParse(frame).success).toBe(false);
+  });
+
+  const fileId = 'F'.repeat(43);
+
+  it('accepts an upload_link frame: contacts and a size, and nothing says who sends', () => {
+    const frame = { action: 'upload_link', to: [deviceId, 'B'.repeat(43)], size: 2048 };
+    expect(ClientActionSchema.parse(frame)).toEqual(frame);
+    // The sender is the connection's: a "from" in the frame is dropped, never used.
+    expect(ClientActionSchema.parse({ ...frame, from: 'B'.repeat(43) })).toEqual(frame);
+  });
+
+  it('accepts a download_link frame: a file id, and nothing says who asks', () => {
+    const frame = { action: 'download_link', fileId };
+    expect(ClientActionSchema.parse(frame)).toEqual(frame);
+  });
+
+  it('takes file sizes from one byte to 5 GiB, S3’s limit for one upload', () => {
+    expect(FILE_MAX_BYTES).toBe(5 * 1024 ** 3);
+    for (const size of [1, FILE_MAX_BYTES]) {
+      expect(ClientActionSchema.safeParse({ action: 'upload_link', to: [deviceId], size }).success).toBe(true);
+    }
+  });
+
+  it('takes one to fifty receivers for one upload', () => {
+    expect(FILE_MAX_RECEIVERS).toBe(50);
+    const receivers = Array.from({ length: 50 }, (_, i) => String(i).padStart(43, 'R'));
+    expect(ClientActionSchema.safeParse({ action: 'upload_link', to: receivers, size: 1 }).success).toBe(true);
+  });
+
+  it('gives file links two minutes by default, five at most: a file itself lasts as long as a message', () => {
+    expect(FILE_LINK_TTL_SECONDS).toBe(120);
+    expect(FILE_LINK_TTL_MAX_SECONDS).toBe(300);
+    expect(MESSAGE_TTL_SECONDS).toBe(24 * 60 * 60);
+  });
+
+  it('accepts a file_ack frame: a file id, and nothing says who has it', () => {
+    const frame = { action: 'file_ack', fileId };
+    expect(ClientActionSchema.parse(frame)).toEqual(frame);
+    expect(ClientActionSchema.safeParse({ action: 'file_ack', fileId: 'short' }).success).toBe(false);
+  });
+
+  it.each([
+    ['upload_link without a size', { action: 'upload_link', to: [deviceId] }],
+    ['upload_link of no bytes', { action: 'upload_link', to: [deviceId], size: 0 }],
+    ['upload_link of a negative size', { action: 'upload_link', to: [deviceId], size: -1 }],
+    ['upload_link of part of a byte', { action: 'upload_link', to: [deviceId], size: 10.5 }],
+    ['upload_link over 5 GiB', { action: 'upload_link', to: [deviceId], size: 5 * 1024 ** 3 + 1 }],
+    ['upload_link with the size as text', { action: 'upload_link', to: [deviceId], size: '2048' }],
+    ['upload_link to a bad receiver', { action: 'upload_link', to: ['short'], size: 10 }],
+    ['upload_link to nobody', { action: 'upload_link', size: 10 }],
+    ['upload_link to an empty list', { action: 'upload_link', to: [], size: 10 }],
+    ['upload_link to someone twice', { action: 'upload_link', to: [deviceId, deviceId], size: 10 }],
+    ['upload_link to one, not in a list', { action: 'upload_link', to: deviceId, size: 10 }],
+    ['upload_link to 51', { action: 'upload_link', to: Array.from({ length: 51 }, (_, i) => String(i).padStart(43, 'R')), size: 1 }],
+    ['download_link without a file id', { action: 'download_link' }],
+    ['download_link with a short file id', { action: 'download_link', fileId: 'abc' }],
+    ['download_link with a path for a file id', { action: 'download_link', fileId: `../${'a'.repeat(40)}` }],
   ])('rejects %s', (_label, frame) => {
     expect(ClientActionSchema.safeParse(frame).success).toBe(false);
   });
@@ -96,5 +166,39 @@ describe('initials', () => {
     ['a look-alike from another script', 'А'], // Cyrillic
   ])('rejects %s', (_label, initials) => {
     expect(InitialsSchema.safeParse(initials).success).toBe(false);
+  });
+});
+
+describe('PayloadSchema: what a message says, inside its encryption', () => {
+  const key = 'K'.repeat(43);
+  const attachment = { id: 'F'.repeat(43), key, check: 'C'.repeat(43), size: 300000, name: 'photo.png', type: 'image/png' };
+
+  it('is text, as before — a message without a file is unchanged', () => {
+    expect(PayloadSchema.parse({ v: 1, text: 'hi' })).toEqual({ v: 1, text: 'hi' });
+  });
+
+  it('can carry a file: its id, key, check value, size, and a name and type if given', () => {
+    expect(PayloadSchema.parse({ v: 1, text: '', file: attachment })).toEqual({ v: 1, text: '', file: attachment });
+    const bare = { id: attachment.id, key, check: attachment.check, size: 0 };
+    expect(PayloadSchema.parse({ v: 1, text: 'x', file: bare }).file).toEqual(bare);
+  });
+
+  it.each([
+    ['a short key', { key: 'short' }],
+    ['a check that is not base64url', { check: '!'.repeat(43) }],
+    ['a bad file id', { id: '../etc/passwd' }],
+    ['a negative size', { size: -1 }],
+    ['a size over 5 GiB', { size: 5 * 1024 ** 3 + 1 }],
+    ['an empty name', { name: '' }],
+    ['a name with a newline', { name: 'a\nb' }],
+    ['a name with an escape character', { name: 'a\u001b[31mred' }],
+    ['a name too long', { name: 'a'.repeat(256) }],
+  ])('refuses a file with %s', (_label, change) => {
+    expect(PayloadSchema.safeParse({ v: 1, text: '', file: { ...attachment, ...change } }).success).toBe(false);
+  });
+
+  it('lets an older client read the text of a message with a file: it drops what it does not know', () => {
+    const older = PayloadSchema.pick({ v: true, text: true });
+    expect(older.parse({ v: 1, text: 'see attached', file: attachment })).toEqual({ v: 1, text: 'see attached' });
   });
 });

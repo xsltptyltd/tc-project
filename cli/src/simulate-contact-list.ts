@@ -1,4 +1,4 @@
-// `npm run simulation`: twenty people meet each other at random, through the real
+// `npm run simulate-contact-list`: twenty people meet each other at random, through the real
 // backend, so there are contact lists worth looking at (design/DECISIONS.md D13, D18).
 //
 // Everything goes the way it does by hand: each person is a profile in .tc/ with its
@@ -20,6 +20,7 @@ import { AliasRefused, ContactList, ServerError, TcClient, textInvitationCodec, 
 import type { Initials } from 'tc-protocol';
 import { contactLines } from './listing';
 import { Profiles } from './profile';
+import { random } from './random';
 import { roomProximity } from './room';
 
 export interface Person {
@@ -65,25 +66,6 @@ function fail(message: string): never {
   process.exit(1);
 }
 
-/** A small seeded generator (mulberry32): the same seed, the same network. */
-function random(seed: number) {
-  let state = seed >>> 0;
-  const next = () => {
-    state = (state + 0x6d2b79f5) >>> 0;
-    let t = state;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-  const pick = <T>(items: T[]): T => items[Math.floor(next() * items.length)]!;
-  const weighted = <T>(items: T[], weight: (item: T) => number): T => {
-    let left = next() * items.reduce((sum, item) => sum + weight(item), 0);
-    for (const item of items) if ((left -= weight(item)) < 0) return item;
-    return items[items.length - 1]!;
-  };
-  return { next, pick, weighted };
-}
-
 function options() {
   const args = process.argv.slice(2);
   const seedAt = args.indexOf('--seed');
@@ -91,7 +73,7 @@ function options() {
   if (!Number.isInteger(seed) || seed < 0) fail('--seed takes a whole number');
   const known = new Set(['--seed', '--replace', String(args[seedAt + 1])]);
   const unknown = args.filter((a) => !known.has(a));
-  if (unknown.length) fail(`usage: npm run simulation [-- --seed <n>] [-- --replace]\nunknown: ${unknown.join(' ')}`);
+  if (unknown.length) fail(`usage: npm run simulate-contact-list [-- --seed <n>] [-- --replace]\nunknown: ${unknown.join(' ')}`);
   return { seed, replace: args.includes('--replace') };
 }
 
@@ -115,7 +97,7 @@ async function main(): Promise<void> {
   if (own.length && !replace) {
     fail(
       `these profiles exist and were not made by the simulation: ${own.join(', ')}\n` +
-        `run it with -- --replace to replace them (npm run simulation -- --replace)`,
+        `run it with -- --replace to replace them (npm run simulate-contact-list -- --replace)`,
     );
   }
 
@@ -125,14 +107,14 @@ async function main(): Promise<void> {
   await probe.connect().catch(() => fail(`cannot reach the server at ${url} — start it first: npm run dev:server`));
   await probe.close();
 
-  console.log(`seed ${seed} — the same network again: npm run simulation -- --seed ${seed}`);
+  console.log(`seed ${seed} — the same network again: npm run simulate-contact-list -- --seed ${seed}`);
   const result = await simulate({ url, profiles, seed, log: console.log });
   if (result.oneSided || result.forged) process.exit(1);
 }
 
 /**
  * Makes the twenty profiles, replacing any of the same names, and has them meet through
- * the server at `url`. `log` gets what `npm run simulation` prints.
+ * the server at `url`. `log` gets what `npm run simulate-contact-list` prints.
  */
 export async function simulate({
   url,
@@ -272,4 +254,4 @@ export async function simulate({
 }
 
 // Run as a command, not when a test imports it.
-if (process.argv[1]?.endsWith('simulation.ts')) main().catch((error: unknown) => fail(error instanceof Error ? error.message : String(error)));
+if (process.argv[1]?.endsWith('simulate-contact-list.ts')) main().catch((error: unknown) => fail(error instanceof Error ? error.message : String(error)));

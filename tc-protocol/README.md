@@ -24,6 +24,9 @@ seconds of its own clock.
 | `accept` | "I accept X's invitation" — token id, X, my initials, a MAC; makes us contacts | works |
 | `remove` | "X and I are no longer contacts" — for both, waiting messages deleted | works |
 | `contacts` | "who are my contacts?" — used only to drop contacts removed meanwhile | works |
+| `upload_link` | "I want to send Y (and Z…) a file of N bytes" — only to contacts, one upload for all | works |
+| `download_link` | "give me a link to file F" — only those it was sent to, until they have it | works |
+| `file_ack` | "I have file F: I will not download it again" — gone for all after the last | works |
 
 **3. What the backend can say.**
 
@@ -37,6 +40,9 @@ seconds of its own clock.
 | `removed` | "you and X are not contacts" — the answer to `remove`, the same either way |
 | `contact_removed` | to both sides' devices: "X is no longer your contact" — drop it, quietly |
 | `contacts` | the answer to `contacts`: your contacts' device ids |
+| `upload_link` | "PUT the encrypted file, at most N bytes, to this link" — with the file id to pass on |
+| `download_link` | "GET file F, sent by X, at this link" — for 2 minutes |
+| `file_acked` | "you will get no link for file F again" — the same whatever there was |
 | `error` | "that frame was refused", with a short reason |
 
 A sender is never told whether the other person is connected, has received the message
@@ -56,3 +62,17 @@ invitation is known to the backend only by its token id, a hash of a key made fr
 code's secret and a proximity value, neither of which the backend ever sees; the key, the
 MAC and why are in D18. Whatever the reason an invitation is refused — including a code
 accepted from the wrong place — the answer is the same: `invitation_invalid`.
+
+**7. Files.** Never through the websocket: the frames only ask for signed links, and the
+file goes over plain HTTP (`design/DECISIONS.md` D22). A file is named by a random id the
+backend chooses, is 1 byte to 5 GiB, and goes to one receiver or up to 50 with one
+upload. It lasts as long as a message may wait, 24 hours — less once every receiver has
+said it has it (`file_ack`, D24); its links last 2 minutes (`FILE_LINK_TTL_SECONDS`).
+Only a receiver that does not have it yet can have a download link, while the sender is
+still its contact; otherwise `file_invalid`, whatever the reason. A backend with nowhere
+to keep files answers `files_unavailable`.
+
+**8. A file in a message.** The payload can carry a file (`FileAttachmentSchema`): its
+id, its key, its check value, its size, and a name and a type if the sender gives them —
+all of it inside the encryption, where the backend never sees it (D23, D24). A client
+that does not know about files shows the text and ignores the file.

@@ -85,9 +85,9 @@ removed JPS: you are no longer contacts,
 on either side, and whatever was waiting between you is deleted
 ```
 
-For both of you (`design/DECISIONS.md` D21): grace disappears from john's list too — at
-once if john is connected, otherwise the next time john connects. `cli contacts` connects
-first to catch up, so `npm run cli -- contacts john` shows it right away. John is not told.
+For both of you (`design/DECISIONS.md` D21): grace disappears from jean's list too — at
+once if jean is connected, otherwise the next time jean connects. `cli contacts` connects
+first to catch up, so `npm run cli -- contacts jean` shows it right away. Jean is not told.
 Neither can write to the other any more; to be contacts again, they meet again — and
 start afresh: new label, no alias.
 
@@ -118,17 +118,139 @@ person has not received yet (`design/DECISIONS.md` D17). What they have received
 The CLI cannot tell you how many were deleted: the backend does not say, because that
 would tell you whether they had received them (D14).
 
-## A network to look at: `npm run simulation`
+## Sending a file
+
+A file goes in a message. It is encrypted on your side with a key of its own, uploaded
+once to the server, and the message carries what the receiver needs to fetch and open
+it — the file's id, key and check value — encrypted like any message
+(`design/DECISIONS.md` D22–D24):
+
+```
+npm run cli -- send-file alice --to BB ./holiday.jpg --text "from the trip"
+sent holiday.jpg (200000 bytes) to BB:
+  encrypted once, with a key of its own — 200084 bytes — and uploaded once;
+  its key in a message to them, which waits if they are offline.
+  It stays on the server until they have it, a day at most.
+```
+
+Bob's chat fetches it by itself — downloaded, verified, decrypted, kept:
+
+```
+npm run cli -- chat bob --to AZ
+< AZ  [file: holiday.jpg, 200000 bytes]  from the trip
+  saved .tc/received/bob/holiday.jpg: verified, and gone from the server for you
+```
+
+In a chat, `> file <path>` sends one to the person you are writing to.
+
+- **Offline is fine.** The message waits, as any message does (D15), and the file with it:
+  whenever Bob opens his chat, within a day, both arrive. The message is deleted from the
+  server as soon as Bob has it (D9); the file as soon as Bob has kept it.
+- **To several at once:** `--to BB --to CD`. The file is encrypted and uploaded once; each
+  gets the key in a message of their own. It stays on the server until each of them has
+  it — and whoever has it can no longer download it: after the last one, it is deleted
+  at once (D24).
+- **Only between contacts**, and only the receivers: the sender, or anyone else, asking
+  for the file is told there is no such file — as is a receiver once either of them has
+  removed the other, or once it has the file already.
+- **Nothing unverified is kept.** A file changed on the way, cut short, or not the one
+  the message describes is refused and nothing is written — and the server is not told
+  it was received. Files are saved under the sender's name for them, as a plain name in
+  `.tc/received/<you>/`: never a path, never over another file (`photo (2).jpg`).
+- The server keeps only encrypted files, in `./.tc-files` (`TC_FILES`). It learns their
+  size, roughly the original's, and nothing else about them.
+
+### The same, by hand
+
+The six steps of D23, one command each — to see what `send-file` does:
+
+```
+npm run cli -- encrypt-file ./photo.png
+encrypted ./photo.png (300000 bytes) into ./photo.png.enc (300100 bytes), with a new key
+  key    -BEDSJKSnsWqw1X06PXLtxIRuBDv5-p5Q6hcxcyntBg
+  check  vOAOUv8UD9I33tAo2QBWgPZQ3dGidVUYfL7B_bzeocg
+…
+```
+
+The key opens the file; the check value says which file it is, so nobody — not even
+someone else with the key — can swap it. Neither goes to the server. Then ask for an
+upload link for the **encrypted** size — exactly that many bytes will be taken:
+
+```
+npm run cli -- upload-link alice --to BB --size 300100
+a file for BB, exactly 300100 bytes — upload it within 120 s:
+  curl -fT ./file.enc 'http://127.0.0.1:8787/files/<id>?expires=…&size=300100&signature=…'
+file id <id> — give it to them, to run on their side:
+  npm run cli -- download-link <their name> <id>
+```
+
+Upload with that curl line, `./photo.png.enc` for `./file.enc`. Then send Bob the id,
+the key and the check in a message — an ordinary one, encrypted like any other:
+
+```
+npm run cli -- chat alice --to BB
+file <id> key <key> check <check>
+```
+
+Bob reads it in his chat, and asks for his link:
+
+```
+npm run cli -- download-link bob <id>
+a file from AZ, 300100 bytes — download it within 95 s (404 until they have uploaded it):
+  curl -fo ./received.enc 'http://127.0.0.1:8787/files/<id>?expires=…&signature=…'
+```
+
+He downloads with that curl line, and decrypts with the key and check from the message:
+
+```
+npm run cli -- decrypt-file --key <key> --check <check> ./received.enc
+decrypted ./received.enc into ./received (300000 bytes): every piece, and the check value, verified
+```
+
+Anything changed on the way, a file cut short, another file, another key: refused, and
+nothing written. It writes `<file>` without `.enc`, or `--out <path>`, and never over a
+file that exists.
+
+- `encrypt-file` and `decrypt-file` need no profile and no server: only the file, and
+  the key and check.
+- Links last 2 minutes (`FILE_LINK_TTL_SECONDS`, the server's): ask for a new one if it
+  runs out. The file itself waits a day.
+- By hand, nothing tells the server Bob has the file, so it stays until it expires, a
+  day; `send-file` and `chat` tell it as soon as the file is kept, and it goes (D24).
+
+## Files between five people: `npm run simulate-file-exchange`
+
+With the server running:
+
+```
+npm run dev:server               # terminal 1
+npm run simulate-file-exchange   # terminal 2
+```
+
+Five people — nora, oscar, priya, quinn, rosa — meet, all but quinn and rosa. Rosa goes
+offline; the others send twelve files of random sizes, some to one person, some to two
+or three: each encrypted once, uploaded once, its key in a message to each receiver,
+who downloads, verifies, decrypts and keeps it — checked byte for byte. Rosa's files
+wait for her, and arrive when she is back. Then one file shared by two is followed step
+by step: gone for the one who has it, still there for the other, deleted after the
+last. Then it tries what must be refused and shows each refused: more bytes than asked
+for, someone else's file, one's own file, a stranger, a link edited by hand, a file
+altered on the way, another file made with the same key, the wrong key, a file from a
+contact just removed. It prints a `send-file` to try yourself. Like the contact list
+simulation, it prints its seed (`-- --seed 7`) and replaces only its own profiles unless
+given `-- --replace`.
+
+## A network to look at: `npm run simulate-contact-list`
 
 Inviting and accepting by hand gets slow past a few people. With the server running:
 
 ```
 npm run dev:server          # terminal 1
-npm run simulation          # terminal 2
+npm run simulate-contact-list          # terminal 2
 ```
 
 Twenty people — alice, adam, amelia, bob, betty, ben, charlie, chloe, david, emma, frank,
-grace, jane, jon, jack, john, lucy, max, mia, olivia — get a profile and initials chosen
+grace, jane, john, jack, jean, lucy, max, mia, olivia — get a profile and initials chosen
 to collide (three `AB`, three `BB`, three `JS`, two `CD`, two `M`). They then meet at
 random, about sixty times, through the real exchange: an invitation shown in a room, its
 code accepted from the same room. Some codes are ignored, some are tried from another room
@@ -140,9 +262,9 @@ npm run cli -- contacts grace
 npm run cli -- chat grace --to Coach
 ```
 
-- **The same network again:** it prints its seed; `npm run simulation -- --seed 42`.
+- **The same network again:** it prints its seed; `npm run simulate-contact-list -- --seed 42`.
 - **Run again**, it replaces its own twenty profiles. It will not replace a profile it did
-  not make — your own `alice`, say — unless told: `npm run simulation -- --replace`.
+  not make — your own `alice`, say — unless told: `npm run simulate-contact-list -- --replace`.
 - **The contacts are on the server too**, in memory: restart the server and it no
   longer has them. Each person keeps their list — a device does not empty a list of
   several on one answer (D21), and prints a warning instead — but nothing can be sent

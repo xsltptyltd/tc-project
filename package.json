@@ -11,11 +11,16 @@
   ],
   "scripts": {
     "test": "vitest run",
+    "test:s3": "vitest run --config vitest.s3.config.mts",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "dev:server": "tsx ws-backend/lambdas/local/main.ts",
+    "file-links": "tsx ws-backend/lambdas/local/file-links.ts",
+    "s3:download": "tsx ws-backend/lambdas/local/s3proxy.ts download",
+    "dev:s3": "tsx ws-backend/lambdas/local/s3proxy.ts start",
     "cli": "tsx cli/src/main.ts",
     "app": "npm --prefix mobile-app run start --",
-    "simulation": "tsx cli/src/simulation.ts"
+    "simulate-contact-list": "tsx cli/src/simulate-contact-list.ts",
+    "simulate-file-exchange": "tsx cli/src/simulate-file-exchange.ts"
   },
   "engines": {
     "node": ">=22"

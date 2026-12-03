@@ -1,5 +1,5 @@
 import type { DeviceId, Envelope } from 'tc-protocol';
-import type { Connection, ContactStore, InvitationRecord, Store } from '../core/ports';
+import type { Connection, ContactStore, FileGrant, FileRecord, InvitationRecord, Store } from '../core/ports';
 
 /**
  * In-memory Store — and ContactStore — for tests and the local server. Nothing survives
@@ -14,17 +14,24 @@ export class MemoryStore implements Store, ContactStore {
   readonly invitations = new Map<string, InvitationRecord>();
   /** Each device's contacts. A contact is always recorded on both sides. */
   readonly contacts = new Map<DeviceId, Set<DeviceId>>();
+  /** Files being sent, by file id (D22). */
+  readonly files = new Map<string, FileRecord>();
+  /** By file id: the receivers that still have a grant — who have not said they have it (D24). */
+  readonly waiting = new Map<string, Set<DeviceId>>();
 
   /** @param now epoch seconds; what the sweeper compares `expiresAt` with */
   constructor(private readonly now: () => number = () => Math.floor(Date.now() / 1000)) {}
 
-  /** Deletes every expired message, whoever it is for, and every expired invitation. */
+  /** Deletes every expired message, whoever it is for, every expired invitation and file. */
   sweep(now = this.now()): void {
     for (const message of this.messages.values()) {
       if (message.expiresAt <= now) this.remove(message.id);
     }
     for (const invitation of this.invitations.values()) {
       if (invitation.expiresAt <= now) this.invitations.delete(invitation.tokenId);
+    }
+    for (const file of this.files.values()) {
+      if (file.expiresAt <= now) this.forgetFile(file.fileId);
     }
   }
 
@@ -127,6 +134,36 @@ export class MemoryStore implements Store, ContactStore {
       const between = (message.from === a && message.to === b) || (message.from === b && message.to === a);
       if (between) this.remove(message.id);
     }
+  }
+
+  async putFile(file: FileRecord): Promise<void> {
+    this.files.set(file.fileId, { ...file, to: [...file.to] });
+    this.waiting.set(file.fileId, new Set(file.to));
+  }
+  async getFile(to: DeviceId, fileId: string, now: number): Promise<FileGrant | undefined> {
+    const file = this.files.get(fileId);
+    if (!file || !this.waiting.get(fileId)?.has(to) || file.expiresAt <= now) return undefined;
+    return { fileId, from: file.from, to, size: file.size, expiresAt: file.expiresAt };
+  }
+  async releaseFile(to: DeviceId, fileId: string): Promise<boolean> {
+    const waiting = this.waiting.get(fileId);
+    if (!waiting?.delete(to)) return false;
+    if (waiting.size > 0) return false;
+    this.forgetFile(fileId);
+    return true;
+  }
+  async releaseFilesBetween(a: DeviceId, b: DeviceId): Promise<string[]> {
+    const gone: string[] = [];
+    for (const file of [...this.files.values()]) {
+      const receiver = file.from === a ? b : file.from === b ? a : undefined;
+      if (receiver !== undefined && (await this.releaseFile(receiver, file.fileId))) gone.push(file.fileId);
+    }
+    return gone;
+  }
+
+  private forgetFile(fileId: string): void {
+    this.files.delete(fileId);
+    this.waiting.delete(fileId);
   }
 
   /** Nothing about a deleted message is kept, not even that it was delivered. */

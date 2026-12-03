@@ -2,12 +2,12 @@
 // DynamoDB one talking to an in-memory stand-in for the DynamoDB client. The second half
 // runs whole conversations through the router on each, so the two cannot drift apart.
 import { describe, expect, it } from 'vitest';
-import { INVITATION_TTL_SECONDS, MESSAGE_TTL_SECONDS, type Envelope, type ServerEvent } from 'tc-protocol';
-import { PutCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb';
+import { FILE_LINK_TTL_SECONDS, INVITATION_TTL_SECONDS, MESSAGE_TTL_SECONDS, type Envelope, type ServerEvent } from 'tc-protocol';
+import { DeleteCommand, PutCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb';
 import { contactItem, DynamoStore } from '../src/adapters/dynamodb-store';
 import { MemoryStore } from '../src/adapters/memory-store';
 import { onConnect, onDisconnect } from '../src/core/connections';
-import type { ContactStore, Deps, Store } from '../src/core/ports';
+import type { ContactStore, Deps, FileRecord, Store } from '../src/core/ports';
 import { onMessage } from '../src/core/router';
 import { FakeDynamoDB } from './fake-dynamodb';
 import { newDevice } from './helpers';
@@ -16,6 +16,7 @@ const NOW = 1_800_000_000;
 const alice = newDevice().deviceId;
 const bob = newDevice().deviceId;
 const carol = newDevice().deviceId;
+const dave = newDevice().deviceId;
 
 const envelope = (over: Partial<Envelope> = {}): Envelope => ({
   id: 'm1',
@@ -200,6 +201,102 @@ describe.each(stores)('a store %s', (_name, newStore) => {
     });
   });
 
+  describe('files', () => {
+    const F = 'F'.repeat(43);
+    const G = 'G'.repeat(43);
+    const file = (over: Partial<FileRecord> = {}): FileRecord => ({
+      fileId: F,
+      from: alice,
+      to: [bob],
+      size: 2048,
+      expiresAt: NOW + 120,
+      ...over,
+    });
+    const grant = (to: string, over: Partial<FileRecord> = {}) => {
+      const { fileId, from, size, expiresAt } = file(over);
+      return { fileId, from, to, size, expiresAt };
+    };
+
+    it('gives a receiver its grant: the file, as seen by that receiver', async () => {
+      const store = newStore();
+      await store.putFile(file());
+      expect(await store.getFile(bob, F, NOW)).toEqual(grant(bob));
+    });
+
+    it('gives a grant to each receiver of a shared file, and to nobody else', async () => {
+      const store = newStore();
+      await store.putFile(file({ to: [bob, carol] }));
+      expect(await store.getFile(bob, F, NOW)).toEqual(grant(bob));
+      expect(await store.getFile(carol, F, NOW)).toEqual(grant(carol));
+      expect(await store.getFile(alice, F, NOW)).toBeUndefined(); // the sender
+      expect(await store.getFile(dave, F, NOW)).toBeUndefined();
+    });
+
+    it('gives grants until the file’s last second, and not from its expiry on (D8)', async () => {
+      const store = newStore();
+      await store.putFile(file());
+      expect(await store.getFile(bob, F, NOW + 119)).toBeDefined();
+      expect(await store.getFile(bob, F, NOW + 120)).toBeUndefined();
+    });
+
+    it('ends a receiver’s grant when it is released, and says when nobody is left', async () => {
+      const store = newStore();
+      await store.putFile(file({ to: [bob, carol, dave] }));
+      expect(await store.releaseFile(bob, F)).toBe(false);
+      expect(await store.getFile(bob, F, NOW)).toBeUndefined();
+      expect(await store.getFile(carol, F, NOW)).toEqual(grant(carol));
+      expect(await store.releaseFile(dave, F)).toBe(false);
+      expect(await store.releaseFile(carol, F)).toBe(true); // the last one
+      expect(await store.getFile(carol, F, NOW)).toBeUndefined();
+    });
+
+    it('releases nothing for a second release, the sender, a stranger, or an unknown file', async () => {
+      const store = newStore();
+      await store.putFile(file({ to: [bob, carol] }));
+      expect(await store.releaseFile(bob, F)).toBe(false);
+      expect(await store.releaseFile(bob, F)).toBe(false); // again: carol still waits
+      expect(await store.releaseFile(alice, F)).toBe(false);
+      expect(await store.releaseFile(dave, F)).toBe(false);
+      expect(await store.releaseFile(carol, G)).toBe(false);
+      expect(await store.getFile(carol, F, NOW)).toEqual(grant(carol));
+    });
+
+    it('says "nobody left" exactly once, whatever the order of two releases at once', async () => {
+      const store = newStore();
+      await store.putFile(file({ to: [bob, carol] }));
+      const results = await Promise.all([store.releaseFile(bob, F), store.releaseFile(carol, F)]);
+      expect(results.filter(Boolean).length).toBeGreaterThanOrEqual(1);
+      expect(await store.getFile(bob, F, NOW)).toBeUndefined();
+      expect(await store.getFile(carol, F, NOW)).toBeUndefined();
+    });
+
+    it('releases every grant between two devices, both ways, and names the files nobody waits for', async () => {
+      const store = newStore();
+      await store.putFile(file({ fileId: F, from: alice, to: [bob] })); // alice → bob
+      await store.putFile(file({ fileId: G, from: bob, to: [alice, carol] })); // bob → alice and carol
+      const H = 'H'.repeat(43);
+      await store.putFile(file({ fileId: H, from: carol, to: [bob] })); // carol → bob: not between them
+      expect((await store.releaseFilesBetween(alice, bob)).sort()).toEqual([F]);
+      expect(await store.getFile(bob, F, NOW)).toBeUndefined();
+      expect(await store.getFile(alice, G, NOW)).toBeUndefined();
+      expect(await store.getFile(carol, G, NOW)).toBeDefined(); // still waiting
+      expect(await store.getFile(bob, H, NOW)).toBeDefined();
+      expect(await store.releaseFilesBetween(alice, bob)).toEqual([]);
+    });
+
+    it('keeps files apart, and apart from messages, contacts and connections of the same device', async () => {
+      const store = newStore();
+      await store.putFile(file());
+      await store.putFile(file({ fileId: G, from: carol, size: 5 }));
+      await store.putMessage(envelope());
+      await store.putConnection({ connectionId: 'c1', deviceId: bob, connectedAt: NOW });
+      expect(await store.getFile(bob, G, NOW)).toEqual(grant(bob, { fileId: G, from: carol, size: 5 }));
+      expect(ids(await store.listMessages(bob, NOW))).toEqual(['m1']);
+      expect((await store.listConnections(bob)).map((c) => c.connectionId)).toEqual(['c1']);
+      expect(await store.listContacts(bob)).toEqual([]);
+    });
+  });
+
   describe('through the router', () => {
     const send = (to: string) => JSON.stringify({ action: 'send', to, ciphertext: 'c2VjcmV0' });
     const frame = (action: object) => JSON.stringify(action);
@@ -220,6 +317,7 @@ describe.each(stores)('a store %s', (_name, newStore) => {
         messageTtlSeconds: MESSAGE_TTL_SECONDS,
         contacts: store,
         invitationTtlSeconds: INVITATION_TTL_SECONDS,
+        fileLinkTtlSeconds: FILE_LINK_TTL_SECONDS,
         transport: {
           async post(connectionId, event) {
             posted.push({ connectionId, event });
@@ -366,6 +464,50 @@ describe.each(stores)('a store %s', (_name, newStore) => {
 });
 
 describe('the DynamoDB store, specifically', () => {
+  it('writes a file and a grant per receiver in one transaction, each grant in its receiver\'s partition', async () => {
+    const db = new FakeDynamoDB();
+    const store = new DynamoStore('table', db);
+    const F = 'F'.repeat(43);
+    await store.putFile({ fileId: F, from: alice, to: [bob, carol], size: 10, expiresAt: NOW + 120 });
+    expect(db.calls).toEqual(['TransactWriteCommand']);
+    expect(db.items.get(`FILE#${F}|FILE`)).toMatchObject({ from: alice, to: [bob, carol], ttl: NOW + 120 });
+    for (const to of [bob, carol]) {
+      expect(db.items.get(`DEVICE#${to}|FILE#${F}`)).toMatchObject({ from: alice, to, size: 10, ttl: NOW + 120 });
+    }
+    db.calls.length = 0;
+    const send = db.send.bind(db);
+    const inputs: unknown[] = [];
+    db.send = ((command: { input: unknown }) => (inputs.push(command.input), send(command as never))) as typeof db.send;
+    await store.getFile(bob, F, NOW);
+    // One exact read, strongly consistent: the receiver may ask right after the sender.
+    expect(db.calls).toEqual(['GetCommand']);
+    expect(inputs).toEqual([expect.objectContaining({ ConsistentRead: true })]);
+  });
+
+  it('releases a grant with the receiver\'s own grant first, then looks for the others\'', async () => {
+    // The order that makes two releases at once safe: whoever deletes last sees nobody left.
+    const db = new FakeDynamoDB();
+    const store = new DynamoStore('table', db);
+    const F = 'F'.repeat(43);
+    await store.putFile({ fileId: F, from: alice, to: [bob, carol], size: 10, expiresAt: NOW + 120 });
+    db.calls.length = 0;
+    expect(await store.releaseFile(bob, F)).toBe(false);
+    expect(db.calls).toEqual(['DeleteCommand', 'GetCommand', 'GetCommand']);
+    expect(await store.releaseFile(carol, F)).toBe(true);
+    expect([...db.items.keys()].filter((k) => k.includes(F))).toEqual([]);
+  });
+
+  it('says nobody is left to both, if two last receivers release in an unlucky order — harmless', async () => {
+    // Both delete their own grant before either looks: both then see nobody left, and the
+    // file is deleted twice. What must never happen is that neither does.
+    const db = new FakeDynamoDB();
+    const store = new DynamoStore('table', db);
+    const F = 'F'.repeat(43);
+    await store.putFile({ fileId: F, from: alice, to: [bob, carol], size: 10, expiresAt: NOW + 120 });
+    await db.send(new DeleteCommand({ TableName: 'table', Key: { PK: `DEVICE#${carol}`, SK: `FILE#${F}` } }));
+    expect(await store.releaseFile(bob, F)).toBe(true);
+  });
+
   it('writes both halves of a connection in one transaction, and removes both in one', async () => {
     const db = new FakeDynamoDB();
     const store = new DynamoStore('table', db);
@@ -466,7 +608,9 @@ describe('the DynamoDB store, specifically', () => {
     await store.acceptInvitation('T'.repeat(43), { inviter: alice, invitee: bob }, NOW);
     const invitation = db.items.get(`INVITATION#${'T'.repeat(43)}|INVITATION`);
     expect(invitation).toMatchObject({ acceptedBy: bob, ttl: NOW + 20 });
-    expect(JSON.stringify(invitation)).not.toContain('BB'); // the invitee's initials: relayed, never stored
+    // The invitee's initials: relayed, never stored. A stored value, not a substring of the
+    // item: the device ids in it are random, and a random one may well contain "BB".
+    expect(Object.values(invitation!)).not.toContain('BB');
   });
 
   it("answers from the owner's own record — the one in its partition", async () => {

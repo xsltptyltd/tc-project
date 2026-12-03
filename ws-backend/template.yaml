@@ -12,6 +12,9 @@ Parameters:
   DbVersion:
     Type: String
     Default: v1
+  FilesBucket:
+    Type: String
+    Description: The encrypted files bucket, from infra/s3 (DECISIONS D25). Bucket names are global.
 
 Globals:
   Function:
@@ -24,6 +27,7 @@ Globals:
       Variables:
         STAGE: !Ref Stage
         DYNAMODB_TABLE: !Sub '${Project}-${Stage}-${DbVersion}'
+        FILES_BUCKET: !Ref FilesBucket
 
 Resources:
   WebSocketApi:
@@ -90,6 +94,15 @@ Resources:
             - Effect: Allow
               Action: execute-api:ManageConnections
               Resource: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${WebSocketApi}/*'
+            # Files (D25). The links it presigns act with these rights, no more: put and
+            # get a file, and delete one once everyone has it.
+            - Effect: Allow
+              Action: [s3:PutObject, s3:GetObject, s3:DeleteObject]
+              Resource: !Sub 'arn:aws:s3:::${FilesBucket}/files/*'
+            # Without it, S3 answers 403 for a file that is not there, instead of 404.
+            - Effect: Allow
+              Action: s3:ListBucket
+              Resource: !Sub 'arn:aws:s3:::${FilesBucket}'
 
   # ---- authorizer ----------------------------------------------------------
   Authorizer:

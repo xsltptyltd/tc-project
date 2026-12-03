@@ -1,6 +1,5 @@
 import * as SecureStore from 'expo-secure-store';
-import type { ContactBook } from 'tc-client';
-import { storedContactBook } from './stored-book';
+import { storedContactBook, type ContactBook } from 'tc-client';
 
 /**
  * This phone's contact book, in the platform's secure storage (Android Keystore / iOS

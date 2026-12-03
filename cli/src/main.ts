@@ -1,9 +1,10 @@
 // Command-line client for local development. Identities are stored unencrypted in
 // ./.tc/<name>.json — fine for trying things out, not for real use.
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { createInterface } from 'node:readline';
-import { generateIdentity, init } from 'tc-crypto';
-import { DeviceIdSchema, INITIALS_MAX_LENGTH, type Initials } from 'tc-protocol';
+import { parseArgs } from 'node:util';
+import { FileRejected, generateIdentity, init, isFileCheck, isFileKey } from 'tc-crypto';
+import { DeviceIdSchema, FileIdSchema, FileSizeSchema, INITIALS_MAX_LENGTH, type Initials } from 'tc-protocol';
 import {
   AliasRefused,
   ContactList,
@@ -15,7 +16,17 @@ import {
   type Contact,
   type SyncOutcome,
 } from 'tc-client';
-import { DELETE_COMMAND, parseLine } from './commands';
+import { DELETE_COMMAND, FILE_COMMAND, parseLine } from './commands';
+import {
+  decryptedPathFor,
+  decryptFileAt,
+  encryptedPathFor,
+  encryptFileAt,
+  FileCommandError,
+  fileNote,
+  joinValues,
+} from './file-crypto';
+import { receiveFile, sendFile } from './file-transfer';
 import { contactLines } from './listing';
 import { parseInitials, Profiles, type Profile } from './profile';
 import { ROOM_VARIABLE, roomProximity } from './room';
@@ -34,8 +45,24 @@ const USAGE = `usage:
   cli remove <name> <contact>      stop being contacts, on both sides: you disappear from
                                    their list too, and messages waiting between you are deleted
   cli chat <name> --to <contact>   connect; each line typed is sent, incoming lines are printed;
-                                   "${DELETE_COMMAND}" takes back what they have not received yet
+                                   "${DELETE_COMMAND}" takes back what they have not received yet;
+                                   "${FILE_COMMAND} <path>" sends them a file; files sent to you are
+                                   saved in .tc/received/<name>/
+  cli send-file <name> --to <contact> [--to <contact>...] <file> [--text <text>]
+                                   send a file, encrypted once and uploaded once, in a message
+                                   to each; it waits for them if they are offline
+  cli upload-link <name> --to <contact> --size <bytes>
+                                   a link to upload a file of exactly that size for a contact,
+                                   and the file id to give them; only between contacts
+  cli download-link <name> <file id>   a link to download a file a contact sent you
+  cli encrypt-file <file> [--out <path>]
+                                   encrypt a file with a new key of its own, to <file>.enc;
+                                   prints the key and check value the receiver needs
+  cli decrypt-file --key <key> --check <check> <file> [--out <path>]
+                                   decrypt it, only if nothing in it was changed; writes
+                                   <file> without .enc, never over an existing file
   <contact> is an alias, a label or a device id; quote an alias with spaces in it.
+  A file waits for each receiver until they have it, a day at most; links last 2 minutes.
 
 environment:
   TC_URL   websocket url (default ws://127.0.0.1:8787)
@@ -94,8 +121,94 @@ function warnIfRefused(outcome: SyncOutcome): void {
   console.error('  if the server was restarted or replaced, meet again to write to them.');
 }
 
+/** Where `cli chat` keeps the files `name` receives. */
+const receivedDir = (name: string) => join(process.cwd(), '.tc', 'received', name);
+
+/** Why a file could not be sent or received, in a few words. */
+function describeFileError(error: unknown): string {
+  if (error instanceof FileRejected) return `${error.message} — nothing was kept`;
+  if (error instanceof FileCommandError) return error.message;
+  if (error instanceof NotAContact) return 'they are not one of your contacts';
+  if (error instanceof ServerError) {
+    const reasons: Partial<Record<string, string>> = {
+      file_invalid: 'the server has no such file for you: expired, already received, or its sender removed you',
+      files_unavailable: 'this server keeps no files',
+      not_a_contact: 'they are not one of your contacts',
+    };
+    return reasons[error.code] ?? error.message;
+  }
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** A path as it can be pasted into a shell. */
+const shellPath = (path: string) => (/^[\w./-]+$/.test(path) ? path : `'${path.replace(/'/g, `'\\''`)}'`);
+
+/** Runs a file command, turning what it refuses into a message. */
+async function fileCommand(run: () => Promise<void>): Promise<void> {
+  try {
+    await run();
+  } catch (error) {
+    if (error instanceof FileRejected) fail(`refused, ${error.message} — nothing was written`);
+    if (error instanceof FileCommandError) fail(error.message);
+    throw error;
+  }
+}
+
+/** `encrypt-file` and `decrypt-file`: no profile, no server — only a file and a key. */
+async function fileCrypto(command: string, args: string[]): Promise<void> {
+  let values: { out?: string; key?: string; check?: string };
+  let positionals: string[];
+  try {
+    ({ values, positionals } = parseArgs({
+      args: joinValues(args, ['--key', '--check', '--out']),
+      options: { out: { type: 'string' }, key: { type: 'string' }, check: { type: 'string' } },
+      strict: true,
+      allowPositionals: true,
+    }));
+  } catch (error) {
+    fail(`${error instanceof Error ? error.message : String(error)}\n\n${USAGE}`);
+  }
+  const [input] = positionals;
+  if (!input || positionals.length !== 1) fail(USAGE);
+
+  if (command === 'encrypt-file') {
+    if (values.key !== undefined || values.check !== undefined) fail('encrypt-file makes a new key: give it none');
+    const output = values.out ?? encryptedPathFor(input);
+    await fileCommand(async () => {
+      const { key, check, size, encryptedSize } = await encryptFileAt(input, output);
+      console.log(`encrypted ${input} (${size} bytes) into ${output} (${encryptedSize} bytes), with a new key`);
+      console.log(`  key    ${key}`);
+      console.log(`  check  ${check}`);
+      console.log('The key opens the file: send it only in an encrypted message, to whom you send the file.');
+      console.log('(npm run cli -- send-file does all of what follows, and sends the key in the message itself.)');
+      console.log('To send it to a contact by hand:');
+      console.log(`  npm run cli -- upload-link <you> --to <contact> --size ${encryptedSize}`);
+      console.log(`  curl -fT ${shellPath(output)} '<upload link>'`);
+      console.log('  then, in a message to them (npm run cli -- chat <you> --to <contact>):');
+      console.log(`    ${fileNote({ fileId: '<file id>', key, check })}`);
+      console.log('They download it with download-link and curl, then:');
+      console.log(`  npm run cli -- decrypt-file --key ${key} --check ${check} ${shellPath(output)}`);
+    });
+    return;
+  }
+
+  if (!values.key || !values.check) fail('decrypt-file needs the key and the check value: --key <key> --check <check>');
+  if (!isFileKey(values.key)) fail('not a file key — copy the whole key: 43 letters, digits, - and _');
+  if (!isFileCheck(values.check)) fail('not a check value — copy the whole value: 43 letters, digits, - and _');
+  const output = values.out ?? decryptedPathFor(input);
+  await fileCommand(async () => {
+    const { size } = await decryptFileAt(input, output, { key: values.key!, check: values.check! });
+    console.log(`decrypted ${input} into ${output} (${size} bytes): every piece, and the check value, verified`);
+  });
+}
+
 async function main(): Promise<void> {
   const [command, name, ...rest] = process.argv.slice(2);
+  if (command === 'encrypt-file' || command === 'decrypt-file') {
+    await init();
+    await fileCrypto(command, process.argv.slice(3));
+    return;
+  }
   if (!command || !name || !/^[A-Za-z0-9_-]+$/.test(name)) fail(USAGE);
   await init();
 
@@ -226,6 +339,119 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (command === 'upload-link') {
+    let flags: { to?: string; size?: string };
+    try {
+      ({ values: flags } = parseArgs({
+        args: rest,
+        options: { to: { type: 'string' }, size: { type: 'string' } },
+        strict: true,
+      }));
+    } catch {
+      fail(USAGE);
+    }
+    if (!flags.to || !flags.size) fail(USAGE);
+    const size = FileSizeSchema.safeParse(/^\d+$/.test(flags.size) ? Number(flags.size) : NaN);
+    if (!size.success) fail('--size is the number of bytes of the encrypted file: a whole number, 1 or more, up to 5 GiB');
+    const profile = load(name);
+    // Only someone in this device's own list (D20).
+    const contact = await new ContactList(profiles.contactBook(name)).find(flags.to);
+    if (!contact) fail(`${name} has no contact called "${flags.to}" — see: npm run cli -- contacts ${name}`);
+    const client = await connected(name, profile);
+    try {
+      const link = await client.uploadLink(contact.deviceId, size.data);
+      console.log(
+        `a file for ${contact.alias ?? contact.label}, exactly ${link.size} bytes — upload it within ${link.expiresIn} s:`,
+      );
+      // Quoted: the link has & in it, which the shell would take for itself.
+      console.log(`  curl -fT ./file.enc '${link.url}'`);
+      console.log(`file id ${link.fileId} — give it to them, to run on their side:`);
+      console.log(`  npm run cli -- download-link <their name> ${link.fileId}`);
+    } catch (error) {
+      if (error instanceof NotAContact || (error instanceof ServerError && error.code === 'not_a_contact')) {
+        fail('no link: they are not one of your contacts any more — meet and add each other again');
+      }
+      if (error instanceof ServerError && error.code === 'files_unavailable') fail('this server keeps no files');
+      throw error;
+    } finally {
+      await client.close();
+    }
+    return;
+  }
+
+  if (command === 'download-link') {
+    if (rest.length !== 1) fail(USAGE);
+    const fileId = FileIdSchema.safeParse(rest[0]);
+    if (!fileId.success) fail('not a file id — copy the whole id the sender was given: 43 letters, digits, - and _');
+    const client = await connected(name, load(name));
+    try {
+      const link = await client.downloadLink(fileId.data);
+      console.log(
+        `a file from ${link.name}, ${link.size} bytes — download it within ${link.expiresIn} s` +
+          ' (404 until they have uploaded it):',
+      );
+      console.log(`  curl -fo ./received.enc '${link.url}'`);
+    } catch (error) {
+      if (error instanceof ServerError && error.code === 'file_invalid') {
+        fail(
+          'no such file for you: the id is wrong, it was sent to someone else, you already have it, ' +
+            'it expired (a day at most), or its sender is no longer your contact',
+        );
+      }
+      if (error instanceof NotAContact) fail('refused: that file is from someone not in your contacts');
+      if (error instanceof ServerError && error.code === 'files_unavailable') fail('this server keeps no files');
+      throw error;
+    } finally {
+      await client.close();
+    }
+    return;
+  }
+
+  if (command === 'send-file') {
+    let flags: { to?: string[]; text?: string };
+    let positionals: string[];
+    try {
+      ({ values: flags, positionals } = parseArgs({
+        args: rest,
+        options: { to: { type: 'string', multiple: true }, text: { type: 'string' } },
+        strict: true,
+        allowPositionals: true,
+      }));
+    } catch (error) {
+      fail(`${error instanceof Error ? error.message : String(error)}\n\n${USAGE}`);
+    }
+    const [path] = positionals;
+    if (!path || positionals.length !== 1 || !flags.to?.length) fail(USAGE);
+    const profile = load(name);
+    // Only people in this device's own list (D20).
+    const list = new ContactList(profiles.contactBook(name));
+    const receivers: Contact[] = [];
+    for (const who of flags.to) {
+      const contact = await list.find(who);
+      if (!contact) fail(`${name} has no contact called "${who}" — see: npm run cli -- contacts ${name}`);
+      if (!receivers.some((r) => r.deviceId === contact.deviceId)) receivers.push(contact);
+    }
+    const client = await connected(name, profile);
+    try {
+      const { attachment, encryptedSize } = await sendFile(
+        client,
+        receivers.map((r) => r.deviceId),
+        path,
+        flags.text,
+      );
+      const names = receivers.map((r) => r.alias ?? r.label).join(', ');
+      console.log(`sent ${attachment.name} (${attachment.size} bytes) to ${names}:`);
+      console.log(`  encrypted once, with a key of its own — ${encryptedSize} bytes — and uploaded once;`);
+      console.log(`  its key in a message to ${receivers.length === 1 ? 'them' : 'each'}, which waits if they are offline.`);
+      console.log(`  It stays on the server until ${receivers.length === 1 ? 'they have' : 'each has'} it, a day at most.`);
+    } catch (error) {
+      fail(`not sent: ${describeFileError(error)}`);
+    } finally {
+      await client.close();
+    }
+    return;
+  }
+
   if (command === 'chat') {
     if (rest[0] !== '--to' || !rest[1] || rest.length !== 2) fail(USAGE);
     const identity = load(name);
@@ -235,7 +461,22 @@ async function main(): Promise<void> {
     const to = DeviceIdSchema.safeParse(found?.deviceId ?? rest[1]);
     if (!to.success) fail(`${name} has no contact called "${rest[1]}" — see: npm run cli -- contacts ${name}`);
     const client = clientFor(name, identity);
-    client.onMessage((m) => console.log(`< ${m.name}  ${m.text}`));
+    // A file comes with its message and is fetched at once, as a message is shown at once:
+    // downloaded, verified, decrypted, kept — then the backend is told (D24).
+    const receiving = new Set<Promise<void>>();
+    client.onMessage((m) => {
+      if (!m.file) {
+        console.log(`< ${m.name}  ${m.text}`);
+        return;
+      }
+      const about = `${m.file.name ?? 'a file'}, ${m.file.size} bytes`;
+      console.log(`< ${m.name}  [file: ${about}]${m.text ? `  ${m.text}` : ''}`);
+      const done: Promise<void> = receiveFile(client, m, receivedDir(name))
+        .then(({ path }) => console.log(`  saved ${relative(process.cwd(), path)}: verified, and gone from the server for you`))
+        .catch((error: unknown) => console.log(`  not saved: ${describeFileError(error)}`))
+        .finally(() => receiving.delete(done));
+      receiving.add(done);
+    });
     let quitting = false;
     client.onClose(() => {
       if (!quitting) fail('connection closed');
@@ -258,9 +499,18 @@ async function main(): Promise<void> {
         continue;
       }
       try {
+        if (parsed.kind === 'file') {
+          const { attachment, encryptedSize } = await sendFile(client, [to.data], parsed.path);
+          console.log(`> sent ${attachment.name}: ${attachment.size} bytes, ${encryptedSize} encrypted`);
+          continue;
+        }
         await client.send(to.data, parsed.text);
         console.log('> sent');
       } catch (error) {
+        if (error instanceof FileCommandError || (error instanceof ServerError && error.code === 'files_unavailable')) {
+          console.log(`> not sent: ${describeFileError(error)}`);
+          continue;
+        }
         const notAContact =
           error instanceof NotAContact || (error instanceof ServerError && error.code === 'not_a_contact');
         if (!notAContact) throw error;
@@ -268,6 +518,8 @@ async function main(): Promise<void> {
         console.log(`  (${ROOM_VARIABLE}=1 npm run cli -- invite ${name}, then accept on their side)`);
       }
     }
+    // Files still on their way in are finished before leaving.
+    await Promise.allSettled([...receiving]);
     quitting = true;
     await client.close();
     return;
