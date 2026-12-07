@@ -22,10 +22,13 @@ export class MemoryStore implements Store, ContactStore {
   /** @param now epoch seconds; what the sweeper compares `expiresAt` with */
   constructor(private readonly now: () => number = () => Math.floor(Date.now() / 1000)) {}
 
-  /** Deletes every expired message, whoever it is for, every expired invitation and file. */
+  /**
+   * Deletes every expired message, whoever it is for, every expired invitation and file.
+   * A lasting message (D26) never expires: it goes when acknowledged, or with its contact.
+   */
   sweep(now = this.now()): void {
     for (const message of this.messages.values()) {
-      if (message.expiresAt <= now) this.remove(message.id);
+      if (message.expiresAt !== undefined && message.expiresAt <= now) this.remove(message.id);
     }
     for (const invitation of this.invitations.values()) {
       if (invitation.expiresAt <= now) this.invitations.delete(invitation.tokenId);
@@ -78,6 +81,8 @@ export class MemoryStore implements Store, ContactStore {
   async unsendMessages(from: DeviceId, to: DeviceId, messageId?: string): Promise<void> {
     for (const message of this.messages.values()) {
       if (messageId !== undefined && message.id !== messageId) continue;
+      // A lasting message — a read receipt — is never taken back (D26).
+      if (message.expiresAt === undefined) continue;
       if (message.from === from && message.to === to && !this.delivered.has(message.id)) {
         this.remove(message.id);
       }

@@ -13,7 +13,13 @@ What exists is basic: enough to add someone, see who you have, and write to them
 - **Add someone:** one person shows a code, the other enters it. Both must be in the
   same room (below).
 - **Chat:** one conversation per contact, kept in memory only; rename (an alias, on this
-  phone only), take back what they have not received yet, remove.
+  phone only), take back the messages they have not received yet (never a read
+  receipt), remove. Under your messages:
+  sent, then read once they have seen it. Theirs count as read only once on screen —
+  chat open, app in front — not when the phone receives them (`design/DECISIONS.md`
+  D26). Read while you were away, or before you last opened the app: a line in that
+  chat says which messages, by when they were sent. A message read on this phone after
+  it reconnected, or while offline, is not reported.
 
 Not built: the QR code and camera — the code is text, copied and pasted — and
 Bluetooth. **A room stands in for being side by side:** a field on the "Add someone"
@@ -30,7 +36,8 @@ src/ChatScreen.tsx      one conversation
 src/SettingsScreen.tsx  initials, server
 src/room.ts             the room, as a Proximity
 src/contact-book.ts     the contact book in secure storage — laid out there by tc-client's
-                        storedContactBook, tested in tc-client (no phone, no Expo needed)
+                        storedContactBook, tested in tc-client (no phone, no Expo needed);
+                        and what this phone sent, and to whom, for read receipts (D26)
 src/identity.ts         create / load the identity (secure storage)
 src/settings.ts         remembered server address, initials and room
 ```

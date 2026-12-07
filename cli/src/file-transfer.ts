@@ -40,14 +40,15 @@ export function typeOf(name: string): string | undefined {
 
 /**
  * Encrypts the file at `path` once, uploads it once, and sends each of `to` a message
- * carrying it — `text`, and the file's id, key and check value. Resolves what was sent.
+ * carrying it — `text`, and the file's id, key and check value. Resolves what was sent,
+ * and the id of each message, in the order of `to`.
  */
 export async function sendFile(
   client: TcClient,
   to: DeviceId[],
   path: string,
   text = '',
-): Promise<{ attachment: FileAttachment; encryptedSize: number }> {
+): Promise<{ attachment: FileAttachment; encryptedSize: number; messageIds: string[] }> {
   const info = await stat(path).catch(() => undefined);
   if (!info?.isFile()) throw new FileCommandError(`${path}: no such file`);
   const encryptedSize = encryptedFileSize(info.size);
@@ -61,8 +62,9 @@ export async function sendFile(
   const attachment: FileAttachment = { id: link.fileId, key, check, size: info.size, name, ...(type && { type }) };
   // The key to each receiver in a message of its own: cheap — the file is not encrypted
   // again, whoever it is for.
-  for (const receiver of to) await client.send(receiver, text, attachment);
-  return { attachment, encryptedSize };
+  const messageIds: string[] = [];
+  for (const receiver of to) messageIds.push((await client.send(receiver, text, attachment)).messageId);
+  return { attachment, encryptedSize, messageIds };
 }
 
 /**

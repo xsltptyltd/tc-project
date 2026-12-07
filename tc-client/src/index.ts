@@ -14,23 +14,28 @@ import {
 } from 'tc-crypto';
 import {
   InitialsSchema,
+  READ_MAX_IDS,
   type ClientAction,
   type DeviceId,
   type ErrorCode,
   type FileAttachment,
   type Initials,
+  type Payload,
   type ServerEvent,
 } from 'tc-protocol';
 import { ContactList, MemoryContactBook, nameOf, NotAContact, type Contact, type ContactBook } from './contacts';
 import type { Invitation, OpenInvitation } from './invitation';
 import type { Announcement, Proximity } from './proximity';
-import { RecentIds } from './recent-ids';
+import { RecentIds, RecentMap } from './recent-ids';
+import { memorySentBook, type SentBook } from './sent-book';
 
 export * from './contacts';
 export * from './invitation';
 export * from './proximity';
 export * from './recent-ids';
 export * from './stored-book';
+export * from './sent-book';
+export * from './when';
 
 export interface IncomingMessage {
   id: string;
@@ -75,6 +80,50 @@ export interface DownloadLink {
 /** Confirms the backend accepted a message. It says nothing about the receiver. */
 export interface SendReceipt {
   messageId: string;
+}
+
+/**
+ * A contact has seen messages this device sent them (D26). Said by their device, never
+ * by the backend, which kept it without being able to read it — perhaps for days, if
+ * this device was away.
+ */
+export interface ReadReceipt {
+  /** Always a contact, and always the one the messages were sent to. */
+  from: DeviceId;
+  /** What this device calls them: its alias, or its label (D13). */
+  name: string;
+  /**
+   * Messages this device sent to `from`: each by its id, as `send` gave it, and when it
+   * was sent (epoch seconds, this device's clock). Each reported once by a client.
+   */
+  messages: ReadMessage[];
+}
+
+export interface ReadMessage {
+  id: string;
+  sentAt: number;
+}
+
+/**
+ * A contact has downloaded files this device sent them (D26) — said by their device, in a
+ * receipt of their own, for the messages that carried the files to them. A file sent to
+ * several comes back as one of these per receiver, as each has it.
+ */
+export interface DownloadReceipt {
+  /** Always a contact, and always the one these messages were sent to. */
+  from: DeviceId;
+  /** What this device calls them: its alias, or its label (D13). */
+  name: string;
+  /** The messages that carried the files: each by its id, with its file's, and when it was sent. */
+  files: DownloadedFile[];
+}
+
+export interface DownloadedFile {
+  /** the message that carried the file to `from` */
+  id: string;
+  /** the file: the same for everyone it was sent to */
+  fileId: string;
+  sentAt: number;
 }
 
 export class ServerError extends Error {
@@ -124,6 +173,8 @@ export class TcClient {
   // them before this device has added them.
   private accepting = new Set<DeviceId>();
   private messageListeners: Array<(message: IncomingMessage) => void> = [];
+  private readListeners: Array<(receipt: ReadReceipt) => void> = [];
+  private downloadListeners: Array<(receipt: DownloadReceipt) => void> = [];
   private inviteeListeners: Array<(invitee: Contact) => void> = [];
   private readonly contacts: ContactList;
   private forgedInviteeListeners: Array<() => void> = [];
@@ -148,16 +199,31 @@ export class TcClient {
   // Ids acknowledged on the current connection. A message that comes again on a later
   // connection was not deleted — the acknowledgement was lost — so it is acknowledged again.
   private acknowledged = new Set<string>();
+  // Read receipts (D26): what this client received, and from whom, until the app says it
+  // was read — in memory, the most recent only. What this device sent, and to whom, is in
+  // the SentBook it was given, which outlives this object: a receipt may come days later.
+  private unreadFrom = new RecentMap<DeviceId>(REMEMBERED_IDS);
+  // Likewise the messages received with a file, and from whom, until the app says the file
+  // was downloaded (`markDownloaded`).
+  private undownloadedFrom = new RecentMap<DeviceId>(REMEMBERED_IDS);
+  // `send` frames go one at a time, each waiting for its `sent`: the answer carries only
+  // an id, and two answers crossing — frames are handled independently on the backend —
+  // would give each message the other's id, and a receipt the wrong line to mark.
+  private sending: Promise<unknown> = Promise.resolve();
 
   /**
    * @param contacts who this device trusts: the only keys it encrypts to and shows
    *   messages from, filled only by exchanges in person (D20). The default is empty and
    *   forgotten with this object.
+   * @param sent what this device sent, and to whom: the only messages a read receipt is
+   *   believed for (D26). Give every client of a device the same one, kept across
+   *   restarts, for receipts that come later. The default is forgotten with this object.
    */
   constructor(
     private readonly identity: Identity,
     private readonly url: string,
     contacts: ContactBook = new MemoryContactBook(),
+    private readonly sent: SentBook = memorySentBook(),
   ) {
     this.contacts = new ContactList(contacts);
   }
@@ -202,6 +268,33 @@ export class TcClient {
     this.messageListeners.push(listener);
   }
 
+  /**
+   * Called when a contact's device says it has seen messages this device sent them
+   * (D26). Only for ids the SentBook has as sent to that very contact, each once: the
+   * record goes with the first receipt that names it. Anything else in a receipt — ids
+   * never sent, sent to someone else, already reported, receipts' own ids — is ignored.
+   * However long after: a receipt waits for this device on the backend.
+   *
+   * Register it before `connect()`. A client without one leaves receipts on the backend,
+   * for one that has — as it does messages without `onMessage`.
+   */
+  onRead(listener: (receipt: ReadReceipt) => void): void {
+    this.readListeners.push(listener);
+  }
+
+  /**
+   * Called when a contact's device says it has downloaded files this device sent them
+   * (D26) — by the messages that carried them, the same way as `onRead`: only for ids the
+   * SentBook has as sent to that very contact with a file, each once. A file sent to
+   * several is reported once per receiver, as each has it.
+   *
+   * A client with either `onRead` or `onDownloaded` takes every receipt from the backend;
+   * one with neither leaves them there.
+   */
+  onDownloaded(listener: (receipt: DownloadReceipt) => void): void {
+    this.downloadListeners.push(listener);
+  }
+
   /** Called when an established connection ends, whoever ended it. */
   onClose(listener: () => void): void {
     this.closeListeners.push(listener);
@@ -218,13 +311,77 @@ export class TcClient {
    */
   async send(to: DeviceId, text: string, file?: FileAttachment): Promise<SendReceipt> {
     if (!(await this.contacts.get(to))) throw new NotAContact(to);
-    const action: ClientAction = {
-      action: 'send',
-      to,
-      ciphertext: encryptFor(this.identity, to, { v: 1, text, ...(file && { file }) }),
-    };
-    const reply = await this.request(action, 'sent');
+    const sentAt = Math.floor(Date.now() / 1000);
+    // Recorded as the answer is handled, before any later event: a receipt is believed
+    // only for a message recorded as sent to the one it comes from (D26). Only messages
+    // are recorded — never receipts — so there is no receipt for a receipt.
+    let recorded: Promise<void> = Promise.resolve();
+    const reply = await this.sendInOrder(to, { v: 1, text, ...(file && { file }) }, {
+      onSent: (sent) => {
+        recorded = this.sent.put({ id: sent.messageId, to, sentAt, ...(file && { fileId: file.id }) });
+      },
+    });
+    // The message is sent either way: if it could not be recorded, its receipt is ignored.
+    await recorded.catch(() => {});
     return { messageId: reply.messageId };
+  }
+
+  /**
+   * Tells `from` that the person has seen these messages it sent (D26): a read receipt,
+   * encrypted for `from` alone, sent `lasting` — the backend keeps it until `from` has it,
+   * however long `from` is away. The backend cannot read it. When is up to the app: the
+   * phone, once the message is actually on screen; the CLI, when the person types
+   * `> seen` — or as it prints, with `--with-receipt`.
+   *
+   * Only messages this client received from `from` are reported, each once; any other id
+   * is ignored, and if none is left nothing is sent. Rejects with `NotAContact` if `from`
+   * is no longer a contact. If it fails otherwise — not connected, say — those not sent
+   * can be reported again by a later call.
+   */
+  async markRead(from: DeviceId, messageIds: string[]): Promise<void> {
+    await this.sendReceipt('read', this.unreadFrom, from, messageIds);
+  }
+
+  /**
+   * Tells `from` that the person has downloaded the files these messages from it carried
+   * (D26): a file receipt, sent like a read receipt — encrypted by this device for `from`
+   * alone, `lasting`. It names the messages, each this device's own: never the file's id,
+   * nor anything made with its key, which everyone the file was sent to shares. Call it
+   * once a file is downloaded and kept, when the app says so: the CLI at `> seen`, for the
+   * files saved since — or as each is saved, with `--with-receipt`.
+   *
+   * Only messages this client received from `from` with a file are reported, each once;
+   * any other id is ignored, and if none is left nothing is sent. Rejects with
+   * `NotAContact` if `from` is no longer a contact, sending nothing.
+   */
+  async markDownloaded(from: DeviceId, messageIds: string[]): Promise<void> {
+    await this.sendReceipt('downloaded', this.undownloadedFrom, from, messageIds);
+  }
+
+  /** Sends `from` a receipt of this kind for what `pending` has from it among `messageIds`. */
+  private async sendReceipt(
+    type: 'read' | 'downloaded',
+    pending: RecentMap<DeviceId>,
+    from: DeviceId,
+    messageIds: string[],
+  ): Promise<void> {
+    // Taken now, before anything is awaited, so that two calls never report one message
+    // twice. Only messages from `from` are there: never a receipt (D26).
+    const ids = [...new Set(messageIds)].filter((id) => pending.get(id) === from);
+    for (const id of ids) pending.delete(id);
+    if (ids.length === 0) return;
+    if (!(await this.contacts.get(from))) throw new NotAContact(from);
+    let reported = 0;
+    try {
+      while (reported < ids.length) {
+        const some = ids.slice(reported, reported + READ_MAX_IDS);
+        await this.sendInOrder(from, { v: 1, type, ids: some }, { lasting: true });
+        reported += some.length;
+      }
+    } catch (error) {
+      for (const id of ids.slice(reported)) pending.set(id, from);
+      throw error;
+    }
   }
 
   /**
@@ -421,8 +578,10 @@ export class TcClient {
 
   /**
    * Takes back what this device sent to `to` and has not been delivered yet: the one
-   * message `messageId`, or all of them. The backend does not answer, so there is no way
-   * to know what was deleted — by design: that would say whether the receiver got it.
+   * message `messageId`, or all of them. Messages only: the backend leaves this device's
+   * read receipts for `to` where they are, whatever is asked (D26). The backend does not
+   * answer, so there is no way to know what was deleted — by design: that would say
+   * whether the receiver got it.
    */
   unsend(to: DeviceId, messageId?: string): void {
     if (!this.socket || !this.connected) throw new Error('not connected');
@@ -443,7 +602,11 @@ export class TcClient {
    * Sends a frame and waits for the reply of type `expects` (or an error). Rejects if no
    * answer has come after REQUEST_TIMEOUT_MS.
    */
-  private request<T extends Reply['type']>(action: ClientAction, expects: T): Promise<Extract<Reply, { type: T }>> {
+  private request<T extends Reply['type']>(
+    action: ClientAction,
+    expects: T,
+    onAnswer?: (reply: Extract<Reply, { type: T }>) => void,
+  ): Promise<Extract<Reply, { type: T }>> {
     return new Promise((resolve, reject) => {
       if (!this.socket || !this.connected) {
         reject(new Error('not connected'));
@@ -453,6 +616,7 @@ export class TcClient {
         expects,
         resolve: (reply: Reply) => {
           clearTimeout(timer);
+          onAnswer?.(reply as Extract<Reply, { type: T }>);
           resolve(reply as Extract<Reply, { type: T }>);
         },
         reject: (error: Error) => {
@@ -470,6 +634,28 @@ export class TcClient {
       this.pending.push(waiting);
       this.socket.send(JSON.stringify(action));
     });
+  }
+
+  /**
+   * Encrypts `payload` for `to` and sends it once every `send` before it is answered, so
+   * that each `sent` answers the frame it is for. `onSent` is called as the answer is
+   * handled, before the next event is. `lasting`: kept by the backend until `to` has it,
+   * however long — for read receipts only (D26).
+   */
+  private sendInOrder(
+    to: DeviceId,
+    payload: Payload,
+    options: { onSent?: (reply: Extract<Reply, { type: 'sent' }>) => void; lasting?: true } = {},
+  ): Promise<Extract<Reply, { type: 'sent' }>> {
+    const action: ClientAction = {
+      action: 'send',
+      to,
+      ciphertext: encryptFor(this.identity, to, payload),
+      ...(options.lasting && { lasting: true }),
+    };
+    const answered = this.sending.then(() => this.request(action, 'sent', options.onSent));
+    this.sending = answered.catch(() => {});
+    return answered;
   }
 
   private reply(event: Reply): void {
@@ -512,8 +698,12 @@ export class TcClient {
     return this.contacts.addMet(met);
   }
 
-  /** Drops a contact from the list, telling the listeners if it was there. */
+  /**
+   * Drops a contact from the list, and what was sent to it (D21: nothing about a former
+   * contact is kept), telling the listeners if it was there.
+   */
   private async forget(deviceId: DeviceId): Promise<void> {
+    await this.sent.forget(deviceId);
     if (!(await this.contacts.remove(deviceId))) return; // already gone: nothing to tell
     for (const listener of this.contactRemovedListeners) listener(deviceId);
   }
@@ -549,6 +739,40 @@ export class TcClient {
     for (const listener of this.inviteeListeners) listener(invitee);
   }
 
+  /**
+   * A read receipt from `sender`, a contact in this device's own book. Only ids recorded
+   * as sent to `sender` count, and each only once: taking them out of the SentBook is what
+   * reports them. So an id sent to someone else is left for them, an id never sent — or a
+   * receipt's — matches nothing, and a receipt repeated, or naming an id again, finds the
+   * record gone. Nothing else changes.
+   */
+  private async handleRead(sender: Contact, ids: string[]): Promise<void> {
+    const read = await this.sent.take(sender.deviceId, ids, 'read');
+    if (read.length === 0) return;
+    const receipt: ReadReceipt = {
+      from: sender.deviceId,
+      name: nameOf(sender),
+      messages: read.map(({ id, sentAt }) => ({ id, sentAt })),
+    };
+    for (const listener of this.readListeners) listener(receipt);
+  }
+
+  /**
+   * A file receipt from `sender`: the same rules as a read receipt, and only for messages
+   * that carried a file — recorded as sent to `sender`, each once. The file's id is this
+   * device's own record of it, never anything the receipt says.
+   */
+  private async handleDownloaded(sender: Contact, ids: string[]): Promise<void> {
+    const downloaded = await this.sent.take(sender.deviceId, ids, 'downloaded');
+    if (downloaded.length === 0) return;
+    const receipt: DownloadReceipt = {
+      from: sender.deviceId,
+      name: nameOf(sender),
+      files: downloaded.map(({ id, fileId, sentAt }) => ({ id, fileId: fileId!, sentAt })),
+    };
+    for (const listener of this.downloadListeners) listener(receipt);
+  }
+
   /** Once per connection for each message; a repeat within one connection is not needed. */
   private acknowledge(id: string): void {
     if (!this.connected || this.acknowledged.has(id)) return;
@@ -570,14 +794,36 @@ export class TcClient {
         // comes again on the next fetch.
         const sender = await this.contacts.get(from);
         if (!sender) return;
-        let payload: { text: string; file?: FileAttachment };
+        let payload: Payload;
         try {
           payload = decryptFrom(this.identity, from, ciphertext);
         } catch {
           return; // not for us, or not from who it claims: drop it
         }
+        if (payload.type === 'read' || payload.type === 'downloaded') {
+          // Nobody to tell: keep it on the backend, where it waits, for a client that has
+          // someone (D26). Otherwise acknowledged whether or not it matched anything.
+          if (this.readListeners.length === 0 && this.downloadListeners.length === 0) return;
+          // Acknowledged once handled: if the SentBook cannot be read, it comes again.
+          if (payload.type === 'read') await this.handleRead(sender, payload.ids);
+          else await this.handleDownloaded(sender, payload.ids);
+          this.delivered.add(id);
+          this.acknowledge(id);
+          return;
+        }
+        if (event.envelope.expiresAt === undefined) {
+          // A message asked to last: only a receipt may (D26). Not shown — a message
+          // never outlives its day (D8) — and acknowledged, so it does not wait forever.
+          this.delivered.add(id);
+          this.acknowledge(id);
+          return;
+        }
         if (this.messageListeners.length === 0) return; // nobody to give it to: keep it
         this.delivered.add(id);
+        // Until the app says the person saw it (`markRead`), or has its file
+        // (`markDownloaded`), and only from its sender (D26).
+        this.unreadFrom.set(id, from);
+        if (payload.file) this.undownloadedFrom.set(id, from);
         const message: IncomingMessage = {
           id,
           from,

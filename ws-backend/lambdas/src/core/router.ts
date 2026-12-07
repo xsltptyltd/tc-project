@@ -27,7 +27,7 @@ export async function onMessage(deps: Deps, connectionId: string, body: string):
   const action = parsed.data;
   switch (action.action) {
     case 'send':
-      await send(deps, connectionId, connection.deviceId, action.to, action.ciphertext);
+      await send(deps, connectionId, connection.deviceId, action.to, action.ciphertext, action.lasting === true);
       return;
     case 'ack':
       // The receiver comes from the connection, so nobody can delete someone else's
@@ -90,6 +90,7 @@ async function send(
   from: DeviceId,
   to: DeviceId,
   ciphertext: string,
+  lasting: boolean,
 ): Promise<void> {
   // Only to a contact (D19). Refused before anything is stored.
   if (!(await deps.contacts.isContact(from, to))) {
@@ -99,13 +100,16 @@ async function send(
 
   const sentAt = deps.now();
   // The sender is taken from the authenticated connection, never from the frame.
+  // A lasting message — a read receipt (D26) — has no expiry: it waits until its receiver
+  // acknowledges it, or the two stop being contacts. The backend is told it is lasting,
+  // never what it is or what it says.
   const envelope: Envelope = {
     id: deps.newId(),
     from,
     to,
     ciphertext,
     sentAt,
-    expiresAt: sentAt + deps.messageTtlSeconds,
+    ...(!lasting && { expiresAt: sentAt + deps.messageTtlSeconds }),
   };
   await deps.store.putMessage(envelope);
 

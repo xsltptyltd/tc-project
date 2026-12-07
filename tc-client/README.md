@@ -12,6 +12,29 @@ acknowledged and comes again next time.
 `unsend(to, messageId?)` takes back this device's undelivered messages to `to` — one, or
 all (D17). The backend does not answer it.
 
+**Read receipts** (`design/DECISIONS.md` D26). Acknowledged is not read: the app decides
+when the person has seen a message, and calls `markRead(from, ids)` — the phone once it is
+on screen, the CLI when the person types `> seen` (or as it prints, with `--with-receipt`). That sends `from` a receipt, encrypted,
+`lasting`: the backend keeps it until `from` collects it, however long `from` is away.
+Only messages this client received from `from` are reported, each once. `send` records
+every message in a `SentBook` — its id, receiver and time, never a receipt, never text —
+given to the constructor like the contact book, and kept across restarts
+(`storedSentBook(storage)`; `memorySentBook()` by default and in tests). The other side's
+`onRead` listeners get a `ReadReceipt` — ids and when each was sent — only for ids that
+device recorded sending to that very contact, and only once: the record goes with the
+first receipt that names it. Ids sent to someone else, never sent, receipts' own or
+already reported are ignored, and a receipt is never shown as a message, nor answered. **Register `onRead` before `connect()`:** a client without one leaves
+receipts on the backend, for one that has. A message that came `lasting` is not shown:
+only receipts may. `describeSentAt` and `describeReadEarlier` say when such messages were
+sent, for the CLI and the phone alike. **Files** get a receipt of their own, once downloaded: `markDownloaded(from, ids)` on the
+receiver's side — for messages received from `from` with a file, each once — and
+`onDownloaded` on the sender's, with a `DownloadReceipt` per receiver: the messages that
+carried the files to it, and each file's id, from the sender's own record. A file sent to
+several is reported once for each receiver, as each has it. By message, never by file:
+everyone a file was sent to has its key and id. A client with either `onRead` or
+`onDownloaded` takes every receipt. So that each `send` gets the id that is its own,
+`send` frames go one at a time, each after the answer to the one before.
+
 **This device trusts only keys it exchanged in person** (`design/DECISIONS.md` D20). They
 are kept in a `ContactBook` given to the constructor (`src/contacts.ts`): `send` to any
 other key rejects with `NotAContact` before anything is encrypted, and messages from any

@@ -1,35 +1,70 @@
 // One conversation. Messages live only in this app's memory, for as long as it runs:
 // the backend deleted each one when it was received (design/DECISIONS.md D9).
-import { useState } from 'react';
+//
+// Which of their messages are on screen is reported, so that the app can tell them they
+// were read (D26): received is not read — a message is read once it has been shown.
+import { useEffect, useRef, useState } from 'react';
 import { Alert, FlatList, Text, TextInput, View } from 'react-native';
 import { nameOf, type Contact } from 'tc-client';
 import { Button } from './Button';
 import { styles } from './styles';
 
 export interface Line {
+  /** theirs: the message id; mine: made up when written, before there is one */
   key: string;
   mine: boolean;
   text: string;
-  /** shown under a message of mine: sending, sent, or why it failed */
+  /** mine, once the server accepted it: its message id, which a read receipt names (D26) */
+  id?: string;
+  /** shown under a message of mine: sending, sent, read, or why it failed */
   note?: string;
+  /**
+   * Not a message: something that happened — a message of mine, sent before the app was
+   * last opened, read now (D26). Shown small, and never reported as read.
+   */
+  info?: boolean;
 }
+
+/** What FlatList says of a line on screen; named `ViewToken` or `ListViewToken` by React Native versions. */
+interface Shown {
+  item: Line;
+  isViewable: boolean;
+}
+
+/**
+ * How long, and how much of, a message must be on screen to count as seen: most of it,
+ * for a moment — not a line scrolled past.
+ */
+const SEEN = { itemVisiblePercentThreshold: 60, minimumViewTime: 500 };
 
 export function ChatScreen(props: {
   contact: Contact;
   lines: Line[];
   online: boolean;
   onSend(text: string): void;
-  /** Take back what they have not received yet (D17). */
+  /** Take back the messages they have not received yet (D17) — never that you read theirs (D26). */
   onTakeBack(): void;
   /** `undefined` goes back to the label. Resolves an explanation if the alias is refused. */
   onAlias(alias: string | undefined): Promise<string | undefined>;
   onRemove(): void;
+  /** Their messages on screen now, by key; empty once this screen is gone. */
+  onSeen(keys: string[]): void;
 }) {
   const [draft, setDraft] = useState('');
   const [renaming, setRenaming] = useState(false);
   const [alias, setAlias] = useState(props.contact.alias ?? '');
   const [aliasProblem, setAliasProblem] = useState<string>();
   const [tookBack, setTookBack] = useState(false);
+
+  // FlatList wants the same callback for as long as it lives: it calls the latest onSeen.
+  const onSeen = useRef(props.onSeen);
+  onSeen.current = props.onSeen;
+  const seen = useRef(({ viewableItems }: { viewableItems: Shown[] }) =>
+    onSeen.current(
+      viewableItems.filter((v) => v.isViewable && v.item && !v.item.mine && !v.item.info).map((v) => v.item.key),
+    ),
+  ).current;
+  useEffect(() => () => onSeen.current([]), []);
 
   function send() {
     const text = draft.trim();
@@ -73,7 +108,9 @@ export function ChatScreen(props: {
         />
         <Button title="Remove" kind="danger" disabled={!props.online} onPress={confirmRemove} testID="remove" />
       </View>
-      {tookBack && <Text style={styles.help}>Deleted whatever they had not received yet.</Text>}
+      {tookBack && (
+        <Text style={styles.help}>Deleted the messages they had not received yet. That you read theirs, they still learn.</Text>
+      )}
       {renaming && (
         <View>
           <Text style={styles.label}>Your name for them, on this phone only</Text>
@@ -107,13 +144,19 @@ export function ChatScreen(props: {
         contentContainerStyle={styles.list}
         data={props.lines}
         keyExtractor={(line) => line.key}
+        viewabilityConfig={SEEN}
+        onViewableItemsChanged={seen}
         ListEmptyComponent={<Text style={styles.empty}>No messages. Nothing is kept once the app is closed.</Text>}
-        renderItem={({ item }) => (
-          <View style={[styles.bubble, item.mine ? styles.mine : styles.theirs]}>
-            <Text style={styles.bubbleText}>{item.text}</Text>
-            {item.note && <Text style={styles.note}>{item.note}</Text>}
-          </View>
-        )}
+        renderItem={({ item }) =>
+          item.info ? (
+            <Text style={styles.info}>{item.text}</Text>
+          ) : (
+            <View style={[styles.bubble, item.mine ? styles.mine : styles.theirs]}>
+              <Text style={styles.bubbleText}>{item.text}</Text>
+              {item.note && <Text style={styles.note}>{item.note}</Text>}
+            </View>
+          )
+        }
       />
 
       <View style={[styles.row, { paddingBottom: 8 }]}>

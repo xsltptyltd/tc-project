@@ -24,6 +24,37 @@ describe('initials typed on the command line', () => {
   });
 });
 
+describe('what a profile sent, and to whom (D26)', () => {
+  let dir: string;
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+  const bob = 'B'.repeat(43);
+
+  it('is kept in a file of its own, from one run of the CLI to the next', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'tc-cli-'));
+    await new Profiles(dir).sentBook('alice').put({ id: 'm1', to: bob, sentAt: 1_800_000_000 });
+    const later = new Profiles(dir).sentBook('alice');
+    expect(await later.take(bob, ['m1'])).toEqual([{ id: 'm1', to: bob, sentAt: 1_800_000_000 }]);
+    expect(await new Profiles(dir).sentBook('alice').take(bob, ['m1'])).toEqual([]); // taken once
+  });
+
+  it('holds ids, receivers and times — never text — readable only by its owner', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'tc-cli-'));
+    const profiles = new Profiles(dir);
+    await profiles.sentBook('alice').put({ id: 'm1', to: bob, sentAt: 1 });
+    expect(statSync(profiles.sentPath('alice')).mode & 0o777).toBe(0o600);
+    expect(readFileSync(profiles.sentPath('alice'), 'utf8')).toContain('m1');
+  });
+
+  it('goes with the profile', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'tc-cli-'));
+    const profiles = new Profiles(dir);
+    profiles.create('alice', generateIdentity());
+    await profiles.sentBook('alice').put({ id: 'm1', to: bob, sentAt: 1 });
+    profiles.remove('alice');
+    expect(await profiles.sentBook('alice').take(bob, ['m1'])).toEqual([]);
+  });
+});
+
 describe('a local profile', () => {
   let dir: string;
   const newProfiles = () => new Profiles((dir = mkdtempSync(join(tmpdir(), 'tc-cli-'))));
@@ -126,5 +157,20 @@ describe('a local profile', () => {
     expect(profiles.load('max')).toMatchObject({ initials: 'M', simulated: true });
     profiles.remove('max');
     expect(profiles.exists('max')).toBe(false);
+  });
+});
+
+describe('what a profile sent, written by two processes at once (D26)', () => {
+  let dir: string;
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  it('is one record: a chat sees what a send-file run beside it recorded, and neither writes over the other', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'tc-cli-'));
+    const bob = 'B'.repeat(43);
+    const chat = new Profiles(dir).sentBook('alice');
+    await chat.put({ id: 'm1', to: bob, sentAt: 1 });
+    await new Profiles(dir).sentBook('alice').put({ id: 'f1', to: bob, sentAt: 2 }); // `cli send-file`
+    await chat.put({ id: 'm2', to: bob, sentAt: 3 });
+    expect((await chat.take(bob, ['m1', 'f1', 'm2'])).map((r) => r.id)).toEqual(['m1', 'f1', 'm2']);
   });
 });

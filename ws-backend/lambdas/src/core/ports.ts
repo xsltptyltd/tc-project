@@ -48,7 +48,8 @@ export interface Store {
   /**
    * Messages addressed to `deviceId`, oldest first (two sent within the same second may
    * come in either order). Only those with `expiresAt > now`: expiry is enforced here,
-   * on read, whatever the storage does on its own (D8).
+   * on read, whatever the storage does on its own (D8). And lasting ones, which have no
+   * `expiresAt`, whatever their age (D26).
    */
   listMessages(deviceId: DeviceId, now: number): Promise<Envelope[]>;
   /**
@@ -64,7 +65,9 @@ export interface Store {
   markDelivered(to: DeviceId, messageId: string): Promise<boolean>;
   /**
    * Deletes what `from` sent to `to` and was never marked delivered: the one message
-   * `messageId` if given, otherwise all of them. Anything else is left alone.
+   * `messageId` if given, otherwise all of them. Anything else is left alone — and so is
+   * a lasting message, a read receipt, delivered or not: once said, it cannot be taken
+   * back by its sender, by id or with the rest (D26).
    */
   unsendMessages(from: DeviceId, to: DeviceId, messageId?: string): Promise<void>;
   /**

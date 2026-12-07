@@ -2,18 +2,25 @@
 // rename them, remove them. Only people added this way can be written to, and only
 // their messages are shown (design/DECISIONS.md D19, D20).
 //
+// Read receipts (D26): a message is acknowledged as soon as the phone has it (D9), but
+// only said to be read once it has been on screen — its chat open, the app in front.
+// Their phone then marks it read under the message, and so does this one for theirs.
+//
 // Not here yet: the QR code and camera (the code is text for now), and Bluetooth — a
 // room, set by hand, stands in for being side by side (src/room.ts).
 import { StatusBar } from 'expo-status-bar';
 import { useEffect, useRef, useState } from 'react';
-import { BackHandler, KeyboardAvoidingView, Platform, Text, View } from 'react-native';
+import { AppState, BackHandler, KeyboardAvoidingView, Platform, Text, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import {
   AliasRefused,
   ContactList,
+  describeReadEarlier,
   nameOf,
   NotAContact,
   ProximityUnavailable,
+  RecentIds,
+  REMEMBERED_IDS,
   ServerError,
   TcClient,
   textInvitationCodec,
@@ -24,7 +31,7 @@ import type { Identity } from 'tc-crypto';
 import { InitialsSchema } from 'tc-protocol';
 import { Button } from './src/Button';
 import { ChatScreen, type Line } from './src/ChatScreen';
-import { secureContactBook } from './src/contact-book';
+import { secureContactBook, secureSentBook } from './src/contact-book';
 import { ContactsScreen } from './src/ContactsScreen';
 import { loadOrCreateIdentity } from './src/identity';
 import { MeetScreen } from './src/MeetScreen';
@@ -54,16 +61,29 @@ export default function App() {
   const [unread, setUnread] = useState<Record<string, number>>({});
   const [open, setOpen] = useState<{ invitation: OpenInvitation; until: number }>();
   const [busy, setBusy] = useState(false);
+  // Their messages on screen now, by key, as the chat reports them; and whether the app is
+  // in front — a chat left open behind the lock screen is not being read.
+  const [onScreen, setOnScreen] = useState<string[]>([]);
+  const [active, setActive] = useState(AppState.currentState === 'active');
 
   const client = useRef<TcClient | undefined>(undefined);
   // The keys this phone met in person: the only ones it writes to or shows (D20).
   const book = useRef(secureContactBook()).current;
+  // What this phone sent, and to whom: the only messages a read receipt is believed for (D26).
+  const sent = useRef(secureSentBook()).current;
   const list = useRef(new ContactList(book)).current;
   // What the listeners below need to know, whenever they are called.
   const screenRef = useRef(screen);
   screenRef.current = screen;
   const openRef = useRef(open);
   openRef.current = open;
+  // Messages of mine their phone said were read — the most recent only — in case that
+  // comes before this phone has put the message's id on its line.
+  const readEarly = useRef(new RecentIds(REMEMBERED_IDS)).current;
+  // Messages sent before this moment have no line any more: nothing is kept (D9). A
+  // receipt for one — read while this phone was away, or before the app was last
+  // opened — is told as a line of its own instead (D26).
+  const openedAt = useRef(Math.floor(Date.now() / 1000)).current;
 
   const refreshContacts = async () => setContacts(await book.list());
 
@@ -101,6 +121,26 @@ export default function App() {
     return () => void client.current?.close();
   }, []);
 
+  useEffect(() => {
+    const subscription = AppState.addEventListener('change', (state) => setActive(state === 'active'));
+    return () => subscription.remove();
+  }, []);
+
+  // Tell them what has been seen: their messages on screen, in their chat, with the app in
+  // front (D26). The client sends each once, and only for messages it received from them.
+  const threadOnScreen = screen.name === 'chat' ? screen.deviceId : undefined;
+  const online = status === 'online';
+  useEffect(() => {
+    const current = client.current;
+    if (!current || !online || !active || !threadOnScreen) return;
+    const seen = (threads[threadOnScreen] ?? []).filter(
+      (line) => !line.mine && !line.info && onScreen.includes(line.key),
+    );
+    if (seen.length === 0) return;
+    // If it cannot be said now, it is said when this effect runs again: online again, say.
+    current.markRead(threadOnScreen, seen.map((line) => line.key)).catch(() => {});
+  }, [threads, onScreen, threadOnScreen, online, active]);
+
   // The phone's back button goes back to the contacts, and leaves the app from there.
   useEffect(() => {
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
@@ -123,7 +163,7 @@ export default function App() {
     say({});
     setStatus('connecting');
     const url = settings.serverUrl.trim();
-    const next = new TcClient(identity, url, book);
+    const next = new TcClient(identity, url, book, sent);
     next.onMessage((message) => {
       setThreads((all) => ({
         ...all,
@@ -132,6 +172,29 @@ export default function App() {
       const viewing = screenRef.current;
       if (viewing.name !== 'chat' || viewing.deviceId !== message.from) {
         setUnread((all) => ({ ...all, [message.from]: (all[message.from] ?? 0) + 1 }));
+      }
+    });
+    next.onRead(({ from, messages }) => {
+      const sentSinceOpened = messages.filter((m) => m.sentAt >= openedAt).map((m) => m.id);
+      const sentBefore = messages.filter((m) => m.sentAt < openedAt);
+      for (const id of sentSinceOpened) readEarly.add(id);
+      setThreads((all) => ({
+        ...all,
+        [from]: [
+          ...(all[from] ?? []).map((line) =>
+            line.mine && line.id !== undefined && sentSinceOpened.includes(line.id) ? { ...line, note: 'read' } : line,
+          ),
+          ...describeReadEarlier(sentBefore.map((m) => m.sentAt)).map((what, at) => ({
+            key: `read-${sentBefore[0]!.id}-${at}`,
+            mine: false,
+            info: true,
+            text: `They read ${what}.`,
+          })),
+        ],
+      }));
+      const viewing = screenRef.current;
+      if (sentBefore.length > 0 && (viewing.name !== 'chat' || viewing.deviceId !== from)) {
+        setUnread((all) => ({ ...all, [from]: (all[from] ?? 0) + 1 }));
       }
     });
     next.onInvitee((invitee) => {
@@ -229,20 +292,23 @@ export default function App() {
   async function send(to: string, text: string) {
     if (!client.current) return;
     const key = `mine-${Date.now()}-${Math.random()}`;
-    const update = (note: string) =>
+    const update = (change: Partial<Line>) =>
       setThreads((all) => ({
         ...all,
-        [to]: (all[to] ?? []).map((line) => (line.key === key ? { ...line, note } : line)),
+        [to]: (all[to] ?? []).map((line) => (line.key === key ? { ...line, ...change } : line)),
       }));
     setThreads((all) => ({ ...all, [to]: [...(all[to] ?? []), { key, mine: true, text, note: 'sending…' }] }));
     try {
-      await client.current.send(to, text);
-      // Accepted by the server, and nothing more: never "delivered" or "read" (D14).
-      update('sent');
+      const { messageId } = await client.current.send(to, text);
+      // Accepted by the server: all the server ever says (D14). "read" can only come from
+      // their phone, once they have seen it (D26).
+      update({ id: messageId, note: readEarly.has(messageId) ? 'read' : 'sent' });
     } catch (error) {
       const stranger =
         error instanceof NotAContact || (error instanceof ServerError && error.code === 'not_a_contact');
-      update(stranger ? 'not sent: not one of your contacts — meet again to add each other' : `not sent: ${describe(error)}`);
+      update({
+        note: stranger ? 'not sent: not one of your contacts — meet again to add each other' : `not sent: ${describe(error)}`,
+      });
     }
   }
 
@@ -270,7 +336,6 @@ export default function App() {
     }
   }
 
-  const online = status === 'online';
   const chatting = screen.name === 'chat' ? contacts.find((c) => c.deviceId === screen.deviceId) : undefined;
   const title =
     screen.name === 'contacts'
@@ -369,6 +434,7 @@ export default function App() {
               onTakeBack={() => client.current?.unsend(chatting.deviceId)}
               onAlias={(alias) => setAlias(chatting.deviceId, alias)}
               onRemove={() => void remove(chatting)}
+              onSeen={setOnScreen}
             />
           )}
         </KeyboardAvoidingView>

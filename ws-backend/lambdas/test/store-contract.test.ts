@@ -3,7 +3,7 @@
 // runs whole conversations through the router on each, so the two cannot drift apart.
 import { describe, expect, it } from 'vitest';
 import { FILE_LINK_TTL_SECONDS, INVITATION_TTL_SECONDS, MESSAGE_TTL_SECONDS, type Envelope, type ServerEvent } from 'tc-protocol';
-import { DeleteCommand, PutCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb';
+import { DeleteCommand, PutCommand, QueryCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb';
 import { contactItem, DynamoStore } from '../src/adapters/dynamodb-store';
 import { MemoryStore } from '../src/adapters/memory-store';
 import { onConnect, onDisconnect } from '../src/core/connections';
@@ -122,6 +122,54 @@ describe.each(stores)('a store %s', (_name, newStore) => {
       await store.putMessage(envelope());
       await store.markDelivered(bob, 'm1');
       expect(await store.listMessages(bob, NOW)).toEqual([envelope()]);
+    });
+
+    // A read receipt (D26): no expiry at all.
+    const lasting = (over: Partial<Envelope> = {}): Envelope => {
+      const { expiresAt: _none, ...rest } = envelope({ id: 'r1', ...over });
+      return rest;
+    };
+
+    it('keeps a lasting message whatever its age, with the others, oldest first — until acknowledged', async () => {
+      const store = newStore();
+      await store.putMessage(lasting({ sentAt: NOW - 1 }));
+      await store.putMessage(envelope({ id: 'm1', expiresAt: NOW + 10 }));
+      expect(await store.listMessages(bob, NOW)).toEqual([lasting({ sentAt: NOW - 1 }), envelope({ id: 'm1', expiresAt: NOW + 10 })]);
+      const yearsLater = NOW + 10 * 365 * 24 * 60 * 60;
+      expect(ids(await store.listMessages(bob, yearsLater))).toEqual(['r1']);
+      await store.deleteMessage(bob, 'r1');
+      expect(await store.listMessages(bob, yearsLater)).toEqual([]);
+    });
+
+    it('never takes a lasting message back for its sender — all at once, or by id (D26)', async () => {
+      const store = newStore();
+      await store.putMessage(lasting({ id: 'r1' }));
+      await store.putMessage(envelope({ id: 'm1' }));
+      await store.putMessage(lasting({ id: 'r2', sentAt: NOW + 1 }));
+      await store.unsendMessages(alice, bob);
+      expect(ids(await store.listMessages(bob, NOW))).toEqual(['r1', 'r2']);
+      await store.unsendMessages(alice, bob, 'r1');
+      await store.unsendMessages(alice, bob, 'r2');
+      expect(ids(await store.listMessages(bob, NOW))).toEqual(['r1', 'r2']);
+    });
+
+    it('still takes back what is not lasting, around lasting ones, however many (paging)', async () => {
+      const store = newStore();
+      for (let i = 0; i < 5; i++) {
+        await store.putMessage(envelope({ id: `m${i}`, sentAt: NOW + 2 * i }));
+        await store.putMessage(lasting({ id: `r${i}`, sentAt: NOW + 2 * i + 1 }));
+      }
+      await store.unsendMessages(alice, bob);
+      expect(ids(await store.listMessages(bob, NOW))).toEqual(['r0', 'r1', 'r2', 'r3', 'r4']);
+    });
+
+    it('deletes a lasting message with everything else between two who stop being contacts', async () => {
+      const store = newStore();
+      await store.putMessage(lasting());
+      await store.putMessage(lasting({ id: 'r2', from: bob, to: alice }));
+      await store.deleteMessagesBetween(alice, bob);
+      expect(await store.listMessages(bob, NOW)).toEqual([]);
+      expect(await store.listMessages(alice, NOW)).toEqual([]);
     });
   });
 
@@ -388,6 +436,31 @@ describe.each(stores)('a store %s', (_name, newStore) => {
       expect(received('b')).toEqual([]);
     });
 
+    it('keeps a message sent lasting — a read receipt — for as long as it takes, answered the same (D26)', async () => {
+      const { deps, clock, received, answers, posted } = await world();
+      await onConnect(deps, 'b', bob);
+      await onMessage(deps, 'b', frame({ action: 'send', to: alice, ciphertext: 'c2VjcmV0', lasting: true }));
+      await onMessage(deps, 'b', send(alice));
+      // The sender hears exactly what it hears for any message.
+      expect(answers('b')).toEqual([
+        { type: 'sent', messageId: 'm1' },
+        { type: 'sent', messageId: 'm2' },
+      ]);
+
+      clock.now += 30 * 24 * 60 * 60; // alice is away for a month
+      await onConnect(deps, 'a', alice);
+      await onMessage(deps, 'a', frame({ action: 'fetch' }));
+      expect(received('a')).toEqual(['m1']); // the ordinary message expired; the lasting one waited
+      const delivered = posted.find((p) => p.connectionId === 'a' && p.event.type === 'message')!.event;
+      expect(delivered).toMatchObject({ envelope: { id: 'm1', sentAt: NOW } });
+      expect((delivered as { envelope: Envelope }).envelope.expiresAt).toBeUndefined();
+
+      await onMessage(deps, 'a', frame({ action: 'ack', messageId: 'm1' }));
+      await onConnect(deps, 'a2', alice);
+      await onMessage(deps, 'a2', frame({ action: 'fetch' }));
+      expect(received('a2')).toEqual([]); // acknowledged: gone
+    });
+
     it('lets two strangers write only once one has accepted the other’s invitation', async () => {
       const { deps, answers, received } = await world({ strangers: true });
       await onConnect(deps, 'a', alice);
@@ -516,6 +589,29 @@ describe('the DynamoDB store, specifically', () => {
     expect(db.items.size).toBe(2);
     await store.deleteConnection('c1');
     expect(db.items.size).toBe(0);
+  });
+
+  it('takes back everything with no attempt on a read receipt: the query leaves it out (D26)', async () => {
+    const db = new FakeDynamoDB(10);
+    const store = new DynamoStore('table', db);
+    const { expiresAt: _none, ...receipt } = envelope({ id: 'r1' });
+    await store.putMessage(receipt);
+    await store.putMessage(envelope({ id: 'm1' }));
+    db.calls.length = 0;
+    await store.unsendMessages(alice, bob);
+    expect(db.calls).toEqual(['QueryCommand', 'DeleteCommand']); // m1 only
+    expect([...db.items.keys()]).toEqual([`DEVICE#${bob}|MSG#r1`]);
+  });
+
+  it('refuses, in the delete’s own condition, a read receipt named by id — no query to rely on (D26)', async () => {
+    const db = new FakeDynamoDB();
+    const store = new DynamoStore('table', db);
+    const { expiresAt: _none, ...receipt } = envelope({ id: 'r1' });
+    await store.putMessage(receipt);
+    db.calls.length = 0;
+    await store.unsendMessages(alice, bob, 'r1');
+    expect(db.calls).toEqual(['DeleteCommand']); // tried, and refused by DynamoDB
+    expect(db.items.size).toBe(1);
   });
 
   it('acknowledges with a single delete, no read first', async () => {
@@ -687,5 +783,27 @@ describe('the stand-in DynamoDB client', () => {
     });
     await expect(db.send(twice)).rejects.toMatchObject({ name: 'ValidationException' });
     await expect(db.send(put({ PK: 'a', SK: 'b' }, 'attribute_not_exists(owner)'))).rejects.toThrow('reserved word');
+  });
+
+  it('reads OR as DynamoDB does — AND binds tighter — and refuses a bad clause on either side', async () => {
+    const db = new FakeDynamoDB(10); // one page holds them all
+    const query = (FilterExpression: string) =>
+      db.send(
+        new QueryCommand({
+          TableName: 't',
+          KeyConditionExpression: 'PK = :pk',
+          FilterExpression,
+          ExpressionAttributeValues: { ':pk': 'p', ':one': 1, ':two': 2 },
+          ConsistentRead: true,
+        }),
+      );
+    await db.send(put({ PK: 'p', SK: 'none' }));
+    await db.send(put({ PK: 'p', SK: 'one', n: 1 }));
+    await db.send(put({ PK: 'p', SK: 'two', n: 2, m: 2 }));
+    const sks = async (expression: string) => ((await query(expression)).Items as Array<{ SK: string }>).map((i) => i.SK).sort();
+    expect(await sks('attribute_not_exists(n) OR n > :one')).toEqual(['none', 'two']);
+    // a AND b OR c is (a AND b) OR c, not a AND (b OR c)
+    expect(await sks('n = :one AND m = :two OR attribute_not_exists(n)')).toEqual(['none']);
+    await expect(query('attribute_not_exists(n) OR n >= :one')).rejects.toThrow('cannot evaluate');
   });
 });

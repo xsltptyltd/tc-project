@@ -9,6 +9,7 @@ Private one-to-one messaging for people who have met in person.
   and only the receiving phone can open them.
 - **Nothing is kept.** A message is deleted from the server when it is acknowledged, can be
   taken back by its sender until delivered, and expires after 24 hours at the latest.
+  (A read receipt, which says only that a message was read, waits until it is collected.)
 - **No account.** No email, no phone number, no name — only your initials.
 
 Open source under the MIT licence. Status: **early** — a first slice runs locally (two clients exchanging encrypted messages
@@ -21,7 +22,6 @@ deployed. See `design/ROADMAP.md`.
  mobile-app ──wss──► API Gateway WebSocket ──► ws-backend λ ──► DynamoDB tc-{stage}-{v}
      │                    (authorizer λ)            │                 ▲
      │                                              └─► push (APNs/FCM) when offline
-     └──https──► API Gateway REST ──VTL──────────────────────────────┘   (optional, deferred)
      └──https──► S3 (encrypted files, by presigned links: D22–D25)
 ```
 
@@ -33,6 +33,9 @@ deployed. See `design/ROADMAP.md`.
   tap a bubble to reply to that person. Sent messages show for one minute; received messages
   disappear once dismissed (by replying or ticking). The server's copy is gone before that:
   it is deleted as soon as the phone has the message (`design/DECISIONS.md` D9).
+- **Read.** Once you have seen a message, your phone tells the sender's phone, which marks
+  it read — even days later, if the sender was away. Encrypted: the server knows only that
+  it is to be kept until collected, not what it says (D26).
 - **Names.** A contact appears under their initials (`PC`, or `PC2` if you already have a
   `PC`). You can give them an alias on your phone; the server never sees either.
 - **What the server does know:** your initials, which devices are contacts, and when messages
@@ -47,7 +50,7 @@ deployed. See `design/ROADMAP.md`.
 | `ws-backend/` | the websocket backend: AWS SAM template + `lambdas/` (logic, handlers, local server) |
 | `tc-client/` | one device's connection to the backend (connect, send, receive), shared by the CLI and the app |
 | `cli/` | command-line client for local development |
-| `infra/` | Terraform, one stack per directory: `dynamodb/`, `api-gateway/` (optional missed-messages REST), `s3/` (media) |
+| `infra/` | Terraform, one stack per directory: `dynamodb/`, `s3/` (media). The API Gateway is the websocket's, in `ws-backend/` (SAM) |
 | `mobile-app/` | the React Native (Expo) app — Android first, iOS later (`DECISIONS.md` D12). Basic screens: contacts, add someone with a code, chat, settings |
 | `design/` | `ROADMAP.md` (where this is going), `DECISIONS.md` (what was decided and why), `README-environments.md` |
 
@@ -68,6 +71,7 @@ npm run file-links   # the file storage alone: a file id and its links, no conta
 npm run cli -- ...   # command-line client, see cli/README.md
 npm run simulate-contact-list    # twenty people meet at random, to have contact lists to look at
 npm run simulate-file-exchange   # five people, one offline, send each other encrypted files
+npm run simulate-receipts        # read receipts, the awkward cases on purpose, each message checked
 npm run app          # the phone app; needs its own install first, see mobile-app/README.md
 ```
 

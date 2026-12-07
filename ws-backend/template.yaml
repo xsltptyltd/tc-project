@@ -30,6 +30,12 @@ Globals:
         FILES_BUCKET: !Ref FilesBucket
 
 Resources:
+  # The one API of the backend (DECISIONS D7): every request a device makes goes through
+  # it, to the Lambdas below. Three routes: $connect (behind the authorizer),
+  # $disconnect, and $default — the wildcard: no route is declared per action, so every
+  # frame after connecting (send, ack, fetch, unsend, invite, …) falls through to
+  # $default and the Router Lambda, which reads `action` itself (src/core/router.ts).
+  # A new action is code in the Router, never a new route here.
   WebSocketApi:
     Type: AWS::ApiGatewayV2::Api
     Properties:
@@ -150,6 +156,7 @@ Resources:
       ApiId: !Ref WebSocketApi
       IntegrationType: AWS_PROXY
       IntegrationUri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${RouterFunction.Arn}/invocations'
+  # The wildcard: whatever `action` a frame names, it lands here.
   DefaultRoute:
     Type: AWS::ApiGatewayV2::Route
     Properties:
@@ -198,6 +205,3 @@ Resources:
 Outputs:
   WebSocketUrl:
     Value: !Sub 'wss://${WebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/${Stage}'
-  AuthorizerFunctionArn:
-    Description: Reused by the REST API in infra/api-gateway (DECISIONS D7)
-    Value: !GetAtt AuthorizerFunction.Arn

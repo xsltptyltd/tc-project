@@ -24,12 +24,19 @@ lambdas/
 | `$connect` / `$disconnect` | `connect` / `disconnect` | written, including the AWS adapters; never run in Lambda |
 | `$default` | `router` | `send` (only between contacts), `fetch`, `ack`, `unsend`, `invite`, `accept`, `remove`, `contacts`, `upload_link`, `download_link` and `file_ack` work — files on S3 (`FILES_BUCKET`), tested on a local S3 |
 
+It is the backend's only API (`design/DECISIONS.md` D7). `$default` is the wildcard: no
+route is declared per action, so every frame after connecting reaches the Router, which
+reads its `action` — a new action is code in `src/core/router.ts`, not a new route.
+`test/api-routes.test.ts` keeps the template so.
+
 The sender of a message is told only that it was accepted (`design/DECISIONS.md` D14).
 
 A message is stored, then pushed to every connection its receiver has open. A device that
 was offline gets it by sending `fetch` after connecting, which `tc-client` does on its own
 (D15). The device then acknowledges it and the backend deletes it (D9); anything never
-acknowledged is removed by expiry, 24 hours after it was sent.
+acknowledged is removed by expiry, 24 hours after it was sent. Except a message sent
+`lasting` — a read receipt — which has no expiry: it stays until acknowledged, or until
+the two stop being contacts (D26).
 
 Run it locally from the repository root:
 

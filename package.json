@@ -20,7 +20,8 @@
     "cli": "tsx cli/src/main.ts",
     "app": "npm --prefix mobile-app run start --",
     "simulate-contact-list": "tsx cli/src/simulate-contact-list.ts",
-    "simulate-file-exchange": "tsx cli/src/simulate-file-exchange.ts"
+    "simulate-file-exchange": "tsx cli/src/simulate-file-exchange.ts",
+    "simulate-receipts": "tsx cli/src/simulate-receipts.ts"
   },
   "engines": {
     "node": ">=22"

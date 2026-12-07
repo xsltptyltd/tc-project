@@ -16,7 +16,16 @@ import {
   type Contact,
   type SyncOutcome,
 } from 'tc-client';
-import { DELETE_COMMAND, FILE_COMMAND, parseLine } from './commands';
+import {
+  DELETE_COMMAND,
+  DELETED_LINE,
+  FILE_COMMAND,
+  incomingLine,
+  parseLine,
+  savedLine,
+  SEEN_COMMAND,
+  seenLine,
+} from './commands';
 import {
   decryptedPathFor,
   decryptFileAt,
@@ -28,6 +37,7 @@ import {
 } from './file-crypto';
 import { receiveFile, sendFile } from './file-transfer';
 import { contactLines } from './listing';
+import { ChatReceipts } from './chat-receipts';
 import { parseInitials, Profiles, type Profile } from './profile';
 import { ROOM_VARIABLE, roomProximity } from './room';
 
@@ -44,10 +54,16 @@ const USAGE = `usage:
   cli unalias <name> <contact>     back to the contact's label
   cli remove <name> <contact>      stop being contacts, on both sides: you disappear from
                                    their list too, and messages waiting between you are deleted
-  cli chat <name> --to <contact>   connect; each line typed is sent, incoming lines are printed;
-                                   "${DELETE_COMMAND}" takes back what they have not received yet;
+  cli chat <name> --to <contact> [--with-receipt]
+                                   connect; each line typed is sent, incoming lines are printed;
+                                   "${DELETE_COMMAND}" takes back the messages they have not received
+                                   yet — not that you read theirs: read receipts stay;
                                    "${FILE_COMMAND} <path>" sends them a file; files sent to you are
-                                   saved in .tc/received/<name>/
+                                   saved in .tc/received/<name>/;
+                                   "${SEEN_COMMAND}" tells them you have seen what was printed, and
+                                   have the files saved — or, with --with-receipt, that is said
+                                   by itself as they come; yours show "> read" and "> XX has"
+                                   once they say so — while you were away, the next time you chat
   cli send-file <name> --to <contact> [--to <contact>...] <file> [--text <text>]
                                    send a file, encrypted once and uploaded once, in a message
                                    to each; it waits for them if they are offline
@@ -101,9 +117,12 @@ function fail(message: string): never {
   process.exit(1);
 }
 
-/** A client that trusts exactly the keys in this profile's contact book (D20). */
+/**
+ * A client that trusts exactly the keys in this profile's contact book (D20), and believes
+ * read receipts only for what this profile recorded sending (D26).
+ */
 function clientFor(name: string, profile: Profile): TcClient {
-  return new TcClient(profile, serverUrl(), profiles.contactBook(name));
+  return new TcClient(profile, serverUrl(), profiles.contactBook(name), profiles.sentBook(name));
 }
 
 /** Connected, with contacts the other side removed meanwhile dropped (D21). */
@@ -453,26 +472,43 @@ async function main(): Promise<void> {
   }
 
   if (command === 'chat') {
-    if (rest[0] !== '--to' || !rest[1] || rest.length !== 2) fail(USAGE);
+    let flags: { to?: string; 'with-receipt'?: boolean };
+    try {
+      ({ values: flags } = parseArgs({
+        args: rest,
+        options: { to: { type: 'string' }, 'with-receipt': { type: 'boolean' } },
+        strict: true,
+        allowPositionals: false,
+      }));
+    } catch (error) {
+      fail(`${error instanceof Error ? error.message : String(error)}\n\n${USAGE}`);
+    }
+    if (!flags.to) fail(USAGE);
+    const withReceipt = flags['with-receipt'] === true;
     const identity = load(name);
     // A name from the contact list, or a device id — which need not be a contact, but
     // then nothing will be sent.
-    const found = await new ContactList(profiles.contactBook(name)).find(rest[1]);
-    const to = DeviceIdSchema.safeParse(found?.deviceId ?? rest[1]);
-    if (!to.success) fail(`${name} has no contact called "${rest[1]}" — see: npm run cli -- contacts ${name}`);
+    const found = await new ContactList(profiles.contactBook(name)).find(flags.to);
+    const to = DeviceIdSchema.safeParse(found?.deviceId ?? flags.to);
+    if (!to.success) fail(`${name} has no contact called "${flags.to}" — see: npm run cli -- contacts ${name}`);
     const client = clientFor(name, identity);
     // A file comes with its message and is fetched at once, as a message is shown at once:
     // downloaded, verified, decrypted, kept — then the backend is told (D24).
     const receiving = new Set<Promise<void>>();
+    // Each message is acknowledged as it arrives (D9). That it was seen — or, for a file,
+    // downloaded — is the person's to say (D26): with `> seen`, or, with --with-receipt,
+    // by itself as things are printed and saved. And receipts for what this person sent —
+    // from this chat, or older ones waiting on the server — are printed.
+    const receipts = new ChatReceipts(client, (line) => console.log(line), { automatic: withReceipt });
     client.onMessage((m) => {
-      if (!m.file) {
-        console.log(`< ${m.name}  ${m.text}`);
-        return;
-      }
-      const about = `${m.file.name ?? 'a file'}, ${m.file.size} bytes`;
-      console.log(`< ${m.name}  [file: ${about}]${m.text ? `  ${m.text}` : ''}`);
+      console.log(incomingLine(m));
+      receipts.printed(m);
+      if (!m.file) return;
       const done: Promise<void> = receiveFile(client, m, receivedDir(name))
-        .then(({ path }) => console.log(`  saved ${relative(process.cwd(), path)}: verified, and gone from the server for you`))
+        .then(({ path }) => {
+          console.log(savedLine(relative(process.cwd(), path)));
+          receipts.saved(m);
+        })
         .catch((error: unknown) => console.log(`  not saved: ${describeFileError(error)}`))
         .finally(() => receiving.delete(done));
       receiving.add(done);
@@ -487,24 +523,36 @@ async function main(): Promise<void> {
     console.log(`you are    ${identity.initials ?? '?'}  ${identity.deviceId}`);
     if (contact) console.log(`writing to ${contact.alias ?? contact.label}  ${to.data}`);
     else console.log(`${to.data} is not one of your contacts: nothing you type will be sent`);
+    console.log(
+      withReceipt
+        ? 'receipts: what is printed here is said to be read, and files saved downloaded, as they come'
+        : `receipts: type "${SEEN_COMMAND}" to tell them you have seen what is printed, and have the files saved`,
+    );
     console.log('connected — type a message and press enter (ctrl-d to quit)');
     const lines = createInterface({ input: process.stdin });
     for await (const line of lines) {
       const parsed = parseLine(line);
       if (parsed.kind === 'skip') continue;
+      if (parsed.kind === 'seen') {
+        // Over the websocket, like "> delete": a receipt to each sender, now (D26).
+        console.log(seenLine(await receipts.seen()));
+        continue;
+      }
       if (parsed.kind === 'delete') {
         // The backend does not say what it deleted: that would say what was delivered.
         client.unsend(to.data);
-        console.log('> deleted whatever they had not received yet');
+        console.log(DELETED_LINE);
         continue;
       }
       try {
         if (parsed.kind === 'file') {
-          const { attachment, encryptedSize } = await sendFile(client, [to.data], parsed.path);
+          const { attachment, encryptedSize, messageIds } = await sendFile(client, [to.data], parsed.path);
+          for (const id of messageIds) receipts.sent(id, { file: attachment.name ?? 'a file' });
           console.log(`> sent ${attachment.name}: ${attachment.size} bytes, ${encryptedSize} encrypted`);
           continue;
         }
-        await client.send(to.data, parsed.text);
+        const { messageId } = await client.send(to.data, parsed.text);
+        receipts.sent(messageId, { text: parsed.text });
         console.log('> sent');
       } catch (error) {
         if (error instanceof FileCommandError || (error instanceof ServerError && error.code === 'files_unavailable')) {
@@ -518,8 +566,9 @@ async function main(): Promise<void> {
         console.log(`  (${ROOM_VARIABLE}=1 npm run cli -- invite ${name}, then accept on their side)`);
       }
     }
-    // Files still on their way in are finished before leaving.
+    // Files still on their way in are finished before leaving; then receipts are sent.
     await Promise.allSettled([...receiving]);
+    await receipts.flush();
     quitting = true;
     await client.close();
     return;

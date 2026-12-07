@@ -16,10 +16,10 @@ seconds of its own clock.
 
 | Frame | Meaning | State |
 |---|---|---|
-| `send` | "deliver this encrypted text to that device" — only to a contact | works |
+| `send` | "deliver this encrypted text to that device" — only to a contact; `lasting`: keep it until collected (read receipts) | works |
 | `ack` | "I have message X, delete it" — sent by the client as soon as it has it | works; no answer |
 | `fetch` | "send me what is waiting for me" — sent right after connecting | works |
-| `unsend` | "take back what I sent to Y that they have not received" — one message, or all | works; no answer |
+| `unsend` | "take back what I sent to Y that they have not received" — one message, or all; never a read receipt | works; no answer |
 | `invite` | "hold this invitation for a few seconds" — a token id and my initials | works |
 | `accept` | "I accept X's invitation" — token id, X, my initials, a MAC; makes us contacts | works |
 | `remove` | "X and I are no longer contacts" — for both, waiting messages deleted | works |
@@ -45,16 +45,24 @@ seconds of its own clock.
 | `file_acked` | "you will get no link for file F again" — the same whatever there was |
 | `error` | "that frame was refused", with a short reason |
 
-A sender is never told whether the other person is connected, has received the message
-or has read it (`design/DECISIONS.md` D14). Only the receiver of a message can delete it,
-and the backend's answer to `ack` is always the same: nothing (D9).
+The backend never tells a sender whether the other person is connected, has received
+the message or has read it (`design/DECISIONS.md` D14). Only the receiver of a message
+can delete it, and the backend's answer to `ack` is always the same: nothing (D9). That a
+message was read comes from the reader's own device, inside an encrypted message (5.,
+D26), which the backend keeps until it is collected — the one message without 24 hours.
 
 **4. The envelope** is what the backend stores and forwards: a message id, who it is from,
 who it is to, the encrypted text, when it was sent and when it expires (24 hours later).
 The backend can read all of it except the encrypted text. After it expires the message is
-never delivered, even if it is still stored.
+never delivered, even if it is still stored. A message sent `lasting` has no expiry: it
+waits until its receiver acknowledges it. Only read receipts are sent so, and a client
+shows no message that came in one.
 
-**5. Inside the encrypted text** is the payload: a version number and the text.
+**5. Inside the encrypted text** is the payload: a version number and the text — or, for
+a read receipt, the type `read` and the ids of the messages seen, up to 100
+(`ReadPayloadSchema`, `design/DECISIONS.md` D26). The sender believes a receipt only for
+ids it recorded sending to whoever sent the receipt, each once. A message written without
+a type is a message, as before.
 
 **6. Contacts.** A message to anyone who is not a contact is refused: `not_a_contact`
 (`design/DECISIONS.md` D19). Initials are 1 to 4 letters, A to Z, upper case. An
@@ -75,4 +83,7 @@ to keep files answers `files_unavailable`.
 **8. A file in a message.** The payload can carry a file (`FileAttachmentSchema`): its
 id, its key, its check value, its size, and a name and a type if the sender gives them —
 all of it inside the encryption, where the backend never sees it (D23, D24). A client
-that does not know about files shows the text and ignores the file.
+that does not know about files shows the text and ignores the file. Once the file is
+downloaded, the receiver says so in a receipt of its own (`DownloadedPayloadSchema`,
+`type: 'downloaded'`), naming the message that carried the file to it — never the file's
+id or key, which everyone the file was sent to shares (D26).

@@ -1,11 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import {
   ClientActionSchema,
+  EnvelopeSchema,
   FILE_LINK_TTL_MAX_SECONDS,
   FILE_LINK_TTL_SECONDS,
   FILE_MAX_BYTES,
   FILE_MAX_RECEIVERS,
+  MAX_CIPHERTEXT_LENGTH,
+  MessagePayloadSchema,
   PayloadSchema,
+  READ_MAX_IDS,
+  ReadPayloadSchema,
+  DownloadedPayloadSchema,
   formatAuthToken,
   InitialsSchema,
   MESSAGE_TTL_SECONDS,
@@ -180,7 +186,7 @@ describe('PayloadSchema: what a message says, inside its encryption', () => {
   it('can carry a file: its id, key, check value, size, and a name and type if given', () => {
     expect(PayloadSchema.parse({ v: 1, text: '', file: attachment })).toEqual({ v: 1, text: '', file: attachment });
     const bare = { id: attachment.id, key, check: attachment.check, size: 0 };
-    expect(PayloadSchema.parse({ v: 1, text: 'x', file: bare }).file).toEqual(bare);
+    expect(MessagePayloadSchema.parse({ v: 1, text: 'x', file: bare }).file).toEqual(bare);
   });
 
   it.each([
@@ -198,7 +204,90 @@ describe('PayloadSchema: what a message says, inside its encryption', () => {
   });
 
   it('lets an older client read the text of a message with a file: it drops what it does not know', () => {
-    const older = PayloadSchema.pick({ v: true, text: true });
+    const older = MessagePayloadSchema.pick({ v: true, text: true });
     expect(older.parse({ v: 1, text: 'see attached', file: attachment })).toEqual({ v: 1, text: 'see attached' });
+  });
+});
+
+describe('a read receipt, inside its encryption (D26)', () => {
+  const ids = ['0b6e5c1a-6f0e-4d43-9a4e-2f1f5d0c7a11', '5c3d2b7e-1a9f-4e2c-8b6d-7e4f3a2c1b00'];
+
+  it('names the messages read, by id, and is told apart from a message by its type', () => {
+    const receipt = { v: 1, type: 'read', ids };
+    expect(PayloadSchema.parse(receipt)).toEqual(receipt);
+    expect(ReadPayloadSchema.safeParse(receipt).success).toBe(true);
+    expect(MessagePayloadSchema.safeParse(receipt).success).toBe(false);
+  });
+
+  it('leaves a message as it was: no type, or the type "message"', () => {
+    expect(PayloadSchema.parse({ v: 1, text: 'hi' })).toEqual({ v: 1, text: 'hi' });
+    expect(PayloadSchema.parse({ v: 1, type: 'message', text: 'hi' })).toEqual({ v: 1, type: 'message', text: 'hi' });
+    expect(ReadPayloadSchema.safeParse({ v: 1, text: 'hi' }).success).toBe(false);
+  });
+
+  it.each([
+    ['no ids', { ids: [] }],
+    ['an empty id', { ids: [''] }],
+    ['an id too long', { ids: ['x'.repeat(65)] }],
+    ['the same id twice', { ids: [ids[0], ids[0]] }],
+    ['too many ids', { ids: Array.from({ length: READ_MAX_IDS + 1 }, (_, i) => `m${i}`) }],
+    ['ids that are not strings', { ids: [1, 2] }],
+    ['an unknown type', { type: 'typing' }],
+  ])('refuses one with %s', (_label, change) => {
+    expect(PayloadSchema.safeParse({ v: 1, type: 'read', ids, ...change }).success).toBe(false);
+  });
+
+  it('fits in one message even at the most ids, each as long as an id can be', () => {
+    const longest = Array.from({ length: READ_MAX_IDS }, (_, i) => `${i}`.padStart(64, 'x'));
+    const plain = JSON.stringify(ReadPayloadSchema.parse({ v: 1, type: 'read', ids: longest }));
+    // nonce (24) and tag (16) added, then base64url: 4 characters for every 3 bytes
+    const encrypted = Math.ceil(((new TextEncoder().encode(plain).length + 24 + 16) * 4) / 3);
+    expect(encrypted).toBeLessThan(MAX_CIPHERTEXT_LENGTH);
+  });
+});
+
+describe('a message asked to last (D26)', () => {
+  const frame = { action: 'send', to: deviceId, ciphertext: 'abc_-123' };
+
+  it('is a send with lasting: true — and nothing else means lasting', () => {
+    expect(ClientActionSchema.parse({ ...frame, lasting: true })).toEqual({ ...frame, lasting: true });
+    expect(ClientActionSchema.parse(frame)).toEqual(frame);
+    for (const lasting of [false, 'yes', 1]) {
+      expect(ClientActionSchema.safeParse({ ...frame, lasting }).success).toBe(false);
+    }
+  });
+
+  it('is kept in an envelope without an expiry; any other envelope has one', () => {
+    const envelope = { id: 'm1', from: deviceId, to: deviceId, ciphertext: 'abc', sentAt: 1 };
+    expect(EnvelopeSchema.parse(envelope)).toEqual(envelope);
+    expect(EnvelopeSchema.parse({ ...envelope, expiresAt: 2 })).toEqual({ ...envelope, expiresAt: 2 });
+  });
+});
+
+describe('a file receipt, inside its encryption (D26)', () => {
+  const ids = ['0b6e5c1a-6f0e-4d43-9a4e-2f1f5d0c7a11'];
+
+  it('names, by id, the messages whose files were downloaded — and is neither a message nor a read receipt', () => {
+    const receipt = { v: 1, type: 'downloaded', ids };
+    expect(PayloadSchema.parse(receipt)).toEqual(receipt);
+    expect(DownloadedPayloadSchema.safeParse(receipt).success).toBe(true);
+    expect(ReadPayloadSchema.safeParse(receipt).success).toBe(false);
+    expect(MessagePayloadSchema.safeParse(receipt).success).toBe(false);
+    expect(DownloadedPayloadSchema.safeParse({ v: 1, type: 'read', ids }).success).toBe(false);
+  });
+
+  it('carries nothing of the file: no id, key or check is kept if sent along', () => {
+    const parsed = DownloadedPayloadSchema.parse({ v: 1, type: 'downloaded', ids, fileId: 'F'.repeat(43), key: 'K'.repeat(43) });
+    expect(parsed).toEqual({ v: 1, type: 'downloaded', ids });
+  });
+
+  it.each([
+    ['no ids', { ids: [] }],
+    ['an empty id', { ids: [''] }],
+    ['an id too long', { ids: ['x'.repeat(65)] }],
+    ['the same id twice', { ids: [ids[0], ids[0]] }],
+    ['too many ids', { ids: Array.from({ length: READ_MAX_IDS + 1 }, (_, i) => `m${i}`) }],
+  ])('refuses one with %s', (_label, change) => {
+    expect(PayloadSchema.safeParse({ v: 1, type: 'downloaded', ...change }).success).toBe(false);
   });
 });

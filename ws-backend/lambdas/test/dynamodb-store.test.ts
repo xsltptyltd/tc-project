@@ -70,6 +70,14 @@ describe('message items', () => {
     const oneSecond = envelope({ sentAt: 1_800_000_000, expiresAt: 1_800_000_001 });
     expect(messageItem(oneSecond).ttl).toBe(1_800_000_001);
   });
+
+  it('have no expiry and no ttl when lasting — a read receipt — so the table never deletes them (D26)', () => {
+    const { expiresAt: _none, ...lasting } = envelope();
+    const item = messageItem(lasting);
+    expect('ttl' in item).toBe(false);
+    expect('expiresAt' in item).toBe(false);
+    expect(envelopeFrom(item)).toEqual(lasting);
+  });
 });
 
 describe('connection items', () => {

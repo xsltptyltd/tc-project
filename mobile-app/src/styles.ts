@@ -39,4 +39,6 @@ export const styles = StyleSheet.create({
   theirs: { alignSelf: 'flex-start', backgroundColor: '#eee' },
   bubbleText: { fontSize: 15 },
   note: { fontSize: 11, color: '#666', marginTop: 2 },
+  /** Not a message: something that happened, such as a message of yours read days later. */
+  info: { alignSelf: 'center', fontSize: 12, color: '#666', paddingVertical: 2 },
 });

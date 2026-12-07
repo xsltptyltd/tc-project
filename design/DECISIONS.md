@@ -114,16 +114,38 @@ phone, which restores the same identity and therefore their contacts. To be deci
 Known costs: whoever holds the key is that person for good; the old phone keeps working;
 labels and aliases do not come back (D13).
 
-## D7 — The missed-messages REST API uses the same authorizer
+## D7 — One API: the websocket, every request answered by ws-backend's Lambdas
 
-The integration is API Gateway → DynamoDB with no Lambda, but the request is authenticated
-by the same authorizer as the websocket. The query's partition key comes from the
-authorizer, never from the request.
+Everything a device asks of the backend goes over the websocket (API Gateway, `ws-backend/
+template.yaml`), and is answered by ws-backend's Lambdas — no other API, and nothing
+reading or writing the table but them.
+
+- **Three routes.** `$connect`, behind the device authorizer (D3); `$disconnect`; and
+  `$default`, the wildcard. No route is declared per action: every frame after
+  connecting — `send`, `ack`, `fetch`, `unsend`, `invite`, and any action to come —
+  falls through to `$default`, and the Router Lambda reads the action itself
+  (`src/core/router.ts`), the same code the local server runs. A new action is code in
+  the Router, never a new route, a new integration or a new template.
+- **Messages missed while offline** come with `fetch` (D15), over the same connection —
+  delivered, and so no longer taken back (D17), and acknowledged (D9), as any other.
+- **Not chosen: a REST API reading DynamoDB by itself**, API Gateway turning requests
+  into DynamoDB calls with VTL mapping templates and no Lambda. Tried, and removed: a
+  template makes one DynamoDB call, so it could serve a single read — which could not
+  even mark what it gave as delivered — while every other request needs the Lambdas
+  anyway (contact checks, posting to other connections, several writes at once). Two
+  ways in, two things to secure and test, for one read the websocket already gives.
+
+`test/api-routes.test.ts` holds the template to this: one websocket API, those three
+routes, `$default` to the Router, every integration a Lambda proxy, and every action of
+the protocol handled in the Router's code.
 
 ## D8 — After 24 hours a message is never delivered, and it is deleted
 
 A message nobody acknowledged lives 24 hours (`MESSAGE_TTL_SECONDS`). Two mechanisms,
 because they guarantee different things:
+
+(One exception: a read receipt, sent `lasting`, has no expiry and waits until it is
+collected — D26. Everything below is about every other message.)
 
 - **Never delivered after expiry — exact, on read.** Every read skips anything with
   `expiresAt <= now`, whatever the storage has or has not cleaned up yet.
@@ -155,7 +177,8 @@ A message stays on the backend until the receiver acknowledges it, or 24 hours.
   authenticated connection, never from the frame, and an acknowledgement naming someone
   else's message does nothing.
 - The backend answers an acknowledgement with nothing — not even whether the message
-  existed — and the sender is not told (D14). Repeating one is harmless.
+  existed — and the sender is not told (D14). Repeating one is harmless. Acknowledged is
+  not read: that the person has seen it is for their device to say, later (D26).
 - Delivery is at least once: a message the client never acknowledged (connection lost
   first, nobody listening yet, or undecryptable) is delivered again on the next `fetch`,
   until it expires. One that could not be decrypted is never acknowledged; it expires.
@@ -220,10 +243,11 @@ Three layers, from least to most personal:
   use for them, and holds one thing fewer. The cost: a restored account (D6) would not
   get its labels back, only its contacts — and only from the backend's side.
 
-## D14 — No presence, no receipts (for now)
+## D14 — No presence, and the backend never says what happened to a message
 
-A person never learns whether someone else is connected, has received a message, or has
-read it.
+A person never learns whether someone else is connected, or has received a message. That
+a message was read, they learn only from the reader's own device (D26) — never from the
+backend.
 
 - When a message is sent, the backend answers only "accepted". The answer is identical,
   and is given before any delivery attempt, whether or not the receiver is online.
@@ -231,12 +255,16 @@ read it.
 - Taking back a message (D17) gets no answer, so it cannot tell the sender whether the
   message had been delivered.
 - Nothing shows who is online, when someone was last seen, or that someone is typing.
+- **Read receipts** are the one exception, decided in D26: once a person has seen a
+  message, their device tells the sender's device, end to end encrypted, in a message
+  the backend keeps until the sender collects it. The backend cannot read it, and says
+  nothing.
 
 This is about what other people can learn. The backend itself necessarily knows which
 devices are connected, in order to deliver messages; it does not pass that on.
 
 "For now": this can be revisited, but anything that reveals another person's activity
-needs its own decision here first.
+needs its own decision here first, as read receipts have (D26).
 
 ## D15 — Waiting messages are fetched over the websocket, right after connecting
 
@@ -252,8 +280,7 @@ per unexpired message addressed to it, oldest first.
 - A delivered message is deleted when the device acknowledges it (D9). One it has not
   acknowledged comes again on the next `fetch`.
 - Nothing about this is visible to the sender (D14).
-- The REST API for missed messages (D7) is not needed for this. Whether it is still wanted,
-  for example to read messages without opening a websocket, is open.
+- There is no other way to get them: one API, the websocket (D7).
 
 ## D16 — One DynamoDB table, keyed by who needs to find what
 
@@ -271,7 +298,9 @@ on `ttl`). The layout follows the access patterns, not the other way round:
 | a receiver's grant for it (D24) | `DEVICE#<to>` | `FILE#<fileId>` |
 
 A message item also holds the envelope's fields, `ttl`, and `delivered: true` once it has
-been handed to its receiver (D17).
+been handed to its receiver (D17). A lasting one — a read receipt (D26) — has neither
+`expiresAt` nor `ttl`: the table never deletes it, and reads take it whatever its age
+(`attribute_not_exists(expiresAt) OR expiresAt > :now`).
 
 - **Every read is on the base table, strongly consistent. No index is used.** A GSI can
   only be read with eventual consistency, and two reads cannot live with that (below).
@@ -285,13 +314,13 @@ been handed to its receiver (D17).
   message sent a moment after the receiver's fetch could be missed by both, and wait
   until the receiver's next connection.
 - **Messages sit in the receiver's partition.** A `fetch` sent right after connecting sees
-  a message written a moment earlier. The REST read (D7), acknowledgement (D9) and
-  contact-break deletions (D5) all start from a receiver the backend already knows.
+  a message written a moment earlier. Acknowledgement (D9) and contact-break deletions
+  (D5) start from a receiver the backend already knows too.
 - **The sort key is the message id, not the time.** An acknowledgement carries only the
   id, and the receiver comes from the connection: together they are the exact key, so
   acknowledging is one delete with no read first. Oldest-first order is restored by
   sorting on `sentAt` after reading, which costs nothing because `fetch` reads the
-  receiver's messages anyway; the REST read (D7) will have to do the same.
+  receiver's messages anyway.
 - **GSI1 stays declared and unused.** An index is used when an access pattern cannot be
   answered from a partition the backend already knows — not before.
 - The `ttl` attribute is `expiresAt` on messages (best effort; reads still filter, D8)
@@ -355,6 +384,14 @@ sender is taken from the authenticated connection, never from the frame.
 - On DynamoDB this stays in the receiver's partition (the frame names the receiver): one
   conditional delete for one message; for all, a consistent query of that partition for
   the sender's undelivered messages, then one conditional delete each. No new index.
+- **Messages only, never a read receipt** (D26). A receipt is a message its sender
+  sent, so "everything I sent to B" would include it: B reads A's message while A is
+  away, types `> delete`, and A never learns it was read. So the backend never takes
+  back a lasting message, undelivered or not — with the rest, or named by its id, which
+  its sender was told. In memory, unsend skips it; on DynamoDB the query leaves it out,
+  and the delete's own condition (`attribute_exists(expiresAt)`) refuses it, so naming
+  it does nothing either. The answer is the same nothing, so the sender cannot even tell
+  it stayed.
 
 ## D18 — Invitation codes: meeting, and becoming contacts
 
@@ -591,8 +628,9 @@ then, and nobody can change what it allows. A download link gives only ciphertex
   from 1 second to 5 minutes (`FILE_LINK_TTL_SECONDS=300 npm run dev:server`).
 - **Each device checks its own book too** (D20): it asks for no upload link to a key it
   did not meet in person, and takes no file from one, whatever the backend says.
-- **Nobody is told** (D14): the receiver learns of a file only by being given its id;
-  the sender never learns whether it was downloaded.
+- **The backend tells nobody** (D14): the receiver learns of a file only by being given
+  its id; the backend never tells the sender whether it was downloaded. The receiver's
+  own device does, in a file receipt (D26).
 - **Removing a contact ends its files:** each one's grants for the other's files end
   (D24), and a file nobody else is waiting for is deleted at once.
 - **Where it is kept:** the file by its id, and a grant per receiver in that receiver's
@@ -747,8 +785,9 @@ copy is to a message. The bytes stay where they are; each receiver's access is i
   not encrypted again. Groups (later) use the same.
 - **Removing a contact** ends each one's grants for the other's files; a file nobody
   else is waiting for is deleted at once (D5).
-- **Nobody is told** (D14): the sender never learns who has the file; the answer to
-  `file_ack` is the same whatever there was to release.
+- **The backend tells nobody** (D14): the answer to `file_ack` is the same whatever
+  there was to release, and the sender hears nothing of it. Who has the file, the
+  sender learns from each receiver's device, one by one, in file receipts (D26).
 - **On DynamoDB:** the file at `FILE#<id>`, naming its receivers; a grant per receiver
   at `DEVICE#<to>`, `FILE#<id>` — written in one transaction. Releasing deletes the
   receiver's own grant first, then looks for the others': of two receivers releasing at
@@ -844,3 +883,169 @@ keeping the encrypted file until the upload completes, or encrypting the range a
 the same key and nonce prefix, which gives the same bytes. Downloads need none of it: a
 presigned GET takes a `Range` header (tried on S3Proxy: 206, the rest of the file), so a
 download can resume where it stopped.
+
+## D26 — Read receipts: said by the reader's device, believed only for what was sent to it
+
+A person sees when a message they sent was read — even if they were away for days. The
+reader's device tells the sender's, in a small encrypted message of a new type, `read`,
+naming the messages it saw. The sender's device believes it only for messages it
+recorded sending to that very reader, and marks those read.
+
+**A receipt is a message the backend cannot read.** It goes in an ordinary `send`,
+encrypted for the sender alone (D2); inside, instead of a text, `{ v: 1, type: 'read',
+ids: [...] }` — the ids the backend gave the messages (`ReadPayloadSchema`,
+`tc-protocol`). Only between contacts (D19), deleted once acknowledged (D9), delivered on
+`fetch` (D15), like any message. Up to 100 ids (`READ_MAX_IDS`); more go as several.
+
+**The sender keeps, for each message id, who it was sent to.** Its `SentBook`
+(`tc-client/src/sent-book.ts`) records every message it sends — the id the backend gave
+it, the receiver, the time — and never a receipt. A receipt from X counts only for ids
+recorded as sent to X, and taking them out of the record is what reports them: each id
+counts once, then is gone. Anything else in a receipt is ignored.
+
+- **Kept across restarts,** since a receipt may come days later: the CLI's
+  `.tc/<name>.sent.json`, the phone's secure storage. Ids, receivers and times only —
+  never what a message said, which still exists only in memory (D9). Still, it is a
+  record on the device of who was written to, and when: the last 1000 messages in the
+  terminal, 200 on the phone, the oldest forgotten first, each gone once read, and all of
+  a contact's gone when the contact ends (D21). The CLI's file is read afresh for each
+  operation: a chat and a `cli send-file` run beside it both write it, and one that kept
+  what it read first would ignore receipts for what the other sent — and write over its
+  records. Two writing at the very same instant can still lose one record; that
+  message's receipts are then ignored. The phone's app is alone with its record.
+- **Small writes.** The phone's secure storage takes small values (about 2 kB) and is
+  slow to write, so the record is a ring of pages of 8: a message sent costs one page and
+  a counter, whatever the capacity. A receipt for a message pushed out of the ring is
+  ignored like any unknown id.
+- **Recorded as the backend's answer is handled,** before any later event: a receipt
+  handled after a send always finds it. And `send` frames go one at a time, each after
+  the answer to the one before: the answer, `sent`, carries only the new id, and frames
+  are handled independently on the backend, so two in flight could be answered the other
+  way round — recording each message under the other's id. The cost: a round trip
+  between two messages sent back to back.
+- **Considered and dropped: a mark in each message** — its time, sealed with a key only
+  the sender has, handed back in the receipt — so that the sender would need no record.
+  It cannot name the message: the id is the backend's, given after the message is
+  encrypted. So a reader could pair one genuine mark with any id, or with many, and have
+  messages never sent reported as read.
+
+**What a receipt cannot do** — each a test in `tc-client/test/e2e.test.ts`:
+
+- **Come from a stranger.** It is believed only from a key in the device's own contact
+  book (D20), whatever the backend says; from anyone else it is neither believed nor
+  acknowledged, like any message. Its sender is the one who encrypted it (D2): the
+  backend cannot pass one off as someone else's.
+- **Mark read a message sent to someone else.** C names a message A sent to B: nothing
+  changes for A — nothing reported, and the record stays, so B's own receipt still counts.
+- **Mark read a message never sent.** An id A never sent, or one already reported, or
+  pushed out of the record, matches nothing: nothing happens.
+- **Answer a receipt.** A receipt is never shown, so it is never read: no device sends a
+  receipt for one, and a receipt's own id is never in a sender's record, so one naming it
+  counts for nothing. Receiving a receipt sends nothing at all — two devices cannot bounce
+  receipts back and forth.
+- **Be taken back by the one who read.** `unsend` — the CLI's `> delete`, the phone's
+  "Take back" — takes back messages only: the backend keeps a lasting message whatever
+  its sender asks, by id or with the rest, and answers nothing either way (D17). So
+  reading A's message, then deleting everything sent to A while A is away, still tells A.
+  What does delete a waiting receipt is what deletes everything between two: ending the
+  contact (D21) — for both, not something to do unnoticed.
+- **Count twice.** A receipt delivered again (live, then on `fetch`; or after its
+  acknowledgement was lost), or a new one naming the same ids, finds their records gone
+  — after a restart too. Likewise a *message* delivered again after a lost
+  acknowledgement is not shown again, nor said to be read again (D9): that is the network,
+  not the sender misbehaving.
+
+**Files get a receipt of their own, once downloaded.** A message that carries a file
+(D24) is read like any other; its file, once downloaded and kept, is said to be had in a
+second receipt, `{ v: 1, type: 'downloaded', ids }` (`DownloadedPayloadSchema`) — sent
+the same way, encrypted by the receiver for the sender alone, `lasting`, and, in the
+terminal, at `> seen` — or, with `--with-receipt`, as soon as the file is saved. So the sender sees who has
+a file, one receiver at a time: "BB has [file: plan.png]", then "CD has…", as each
+downloads it. For now only the happy path is handled — a download that fails says nothing.
+
+- **By message, never by file.** A file has one key, shared by everyone it was sent to
+  (D23), and one id: whatever could be said with them, any receiver could say for any
+  other. So a file receipt names the message that carried the file *to that receiver* —
+  one message per receiver, each with its own id — and is encrypted with the receiver's
+  own key, not the file's. The sender's `SentBook` records which messages carried a
+  file, and believes "downloaded" only for those, from the receiver each was sent to,
+  once. Another receiver naming someone else's copy, or the file's id, gets nothing.
+- **Reading is not downloading.** One never counts as the other: a message with a file
+  is awaited read once and downloaded once, and its record goes once both have come. A
+  file receipt for a message that carried no file counts for nothing.
+- **The same rules as read receipts** (below): only from the device's own contacts,
+  never for ids not sent, never twice, never answered with a receipt, never taken back
+  by `> delete`, gone with the contact.
+- **A client with either `onRead` or `onDownloaded`** takes every receipt; one with
+  neither leaves them on the backend.
+
+**It waits until it is collected — no 24 hours.** The frame says `lasting: true`, and
+the backend keeps that message without an expiry: no `expiresAt`, no `ttl`, no sweeping
+(D8, D16). It goes when the sender's device acknowledges it, or when the two stop being
+contacts (D21, which deletes everything between them) — and not otherwise.
+
+- **What the backend learns:** that this message is to last. Only read receipts are
+  sent so, so that says "probably a receipt". Not which messages it names, nor anything
+  else in it. A message cannot outlive its day without the backend being asked to keep
+  it; this is the price of waiting longer. The backend could already guess from timing
+  and size — a small message from B to A soon after A's reached B — which is metadata it
+  has anyway: content is private, this is not (`PROJECT.md`).
+- **Only receipts last.** A device that receives a *message* asked to last does not show
+  it — a message never outlives its day (D8) — and acknowledges it, so it does not wait
+  forever.
+- **Storage with no end date.** A device that never comes back leaves its receipts in
+  the table for good — at most one per batch of its messages someone read. A contact
+  could, with a modified client, send lasting messages without end to someone who never
+  connects; removing the contact deletes them. Nothing caps them yet: a cap per contact,
+  silently dropping the oldest, would need no answer that says anything (D14).
+- **A client with nobody listening for receipts leaves them on the backend,** as it does
+  messages: `cli contacts`, say, which connects and listens to nothing, must not use up
+  what the next chat would show.
+
+**Acknowledged is not read.** `ack` (D9) says the device has the message, and deletes it
+from the backend; `read` says the person has seen it. When that is depends on the screen:
+
+- **Terminal:** as on the phone, the person says when something was seen. `cli chat`
+  acknowledges a message as it arrives, and prints it; the receipts go when the person
+  types `> seen` — for everything printed, and every file saved, since the last time, at
+  once, over the websocket like `> delete`. What is never said to be seen is never said,
+  even when the chat closes. With `cli chat --with-receipt`, printed is seen and saved is
+  downloaded, by themselves: those printed together, such as what was waiting when it
+  connected, in one receipt per sender, a tenth of a second after the last; and before
+  the chat closes, however soon. Either way the sender's chat prints which line,
+  `> read: "see you at 8"`, or, for messages sent from an earlier chat, who read them and
+  when they were sent — the text is not kept anywhere: `> read by BB: your 2 messages
+  sent today at 09:10`.
+- **Phone:** acknowledged as it arrives, as before; read only once it is on screen — its
+  chat open, the app in front, most of its bubble in view for half a second (FlatList's
+  viewability). A message scrolled out of view, or behind the lock screen, is received
+  but not read. The sender's bubble then says "read" instead of "sent"; for one sent
+  before the app was last opened, a line in that chat says the same as the terminal.
+- **The reader's side** checks too: it reports only messages it received from that
+  contact, each once.
+
+**Still not covered: a reader offline.** A receipt is sent by the client that received
+the message, while it is connected. The terminal prints only while connected, so it
+always can. The phone connects with a new client each time, and one that received a
+message before a reconnection cannot report it afterwards; nor can a phone that reads
+while offline. A message read then is never reported.
+
+**An older client** cannot read a receipt: it neither shows nor acknowledges it, and it
+waits on the backend. All the clients are in this repository, and know them.
+
+**Not decided yet:** turning receipts off. Everyone sends them for now; a setting not to
+— and, as usual elsewhere, then not to see other people's — is open.
+
+**Played end to end:** `npm run simulate-receipts` — five people, and the awkward cases
+one after another: the sender offline when it is read, the receiver offline when it is
+sent, closing and reopening, `> seen` forgotten, `> delete` before and after, one file to
+three, `send-file` beside an open chat, two reading each other at once, a contact removed
+while receipts wait. Then every message is checked: shown, exactly one read receipt; not
+shown, none; a file had, exactly one file receipt per receiver; once the contact ended,
+nothing. It found the CLI's record read once and kept (above), now fixed.
+
+Built in `tc-protocol` (the payloads, `lasting`), the backend (no expiry for what lasts,
+both stores), `tc-client` (`SentBook`, `markRead`/`onRead`, `markDownloaded`/
+`onDownloaded`, one `send` at a time), the CLI (its record beside the profile, `cli chat`
+and its receipts, `cli/src/chat-receipts.ts`), and the phone (its record in secure
+storage, the chat screen; it neither sends nor downloads files, so no file receipts).

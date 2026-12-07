@@ -4,7 +4,8 @@
 //   connection, by id       PK CONNECTION#<connectionId>   SK CONNECTION
 //   connection, by device   PK DEVICE#<deviceId>           SK CONNECTION#<connectionId>
 //   message                 PK DEVICE#<to>                 SK MSG#<id>
-//                           + `delivered: true` once handed to the receiver (D17)
+//                           + `delivered: true` once handed to the receiver (D17);
+//                           `ttl` = its expiry, none if it is lasting (D26)
 //   contact                 PK DEVICE#<owner>              SK CONTACT#<other>
 //                           one per side, written and deleted in pairs (D5)
 //   invitation              PK INVITATION#<tokenId>        SK INVITATION
@@ -89,14 +90,15 @@ export function messageItem(envelope: Envelope) {
   return {
     ...messageKey(envelope.to, envelope.id),
     ...envelope,
-    // DynamoDB deletes it some time after it expires; reads never rely on that (D8).
-    ttl: envelope.expiresAt,
+    // DynamoDB deletes it some time after it expires; reads never rely on that (D8). A
+    // lasting message (D26) has neither expiry nor ttl: the table never deletes it.
+    ...(envelope.expiresAt !== undefined && { ttl: envelope.expiresAt }),
   };
 }
 
 export function envelopeFrom(item: Record<string, unknown>): Envelope {
   const { id, from, to, ciphertext, sentAt, expiresAt } = item as ReturnType<typeof messageItem>;
-  return { id, from, to, ciphertext, sentAt, expiresAt };
+  return { id, from, to, ciphertext, sentAt, ...(expiresAt !== undefined && { expiresAt }) };
 }
 
 /**
@@ -241,8 +243,9 @@ export class DynamoStore implements Store, ContactStore {
     const items = await this.queryAll({
       TableName: this.table,
       KeyConditionExpression: 'PK = :device AND begins_with(SK, :message)',
-      // Expiry is enforced on read, because TTL deletion can lag by days (D8).
-      FilterExpression: 'expiresAt > :now',
+      // Expiry is enforced on read, because TTL deletion can lag by days (D8). A lasting
+      // message has no expiry, and always counts (D26).
+      FilterExpression: 'attribute_not_exists(expiresAt) OR expiresAt > :now',
       ExpressionAttributeValues: { ':device': DEVICE(deviceId), ':message': 'MSG#', ':now': now },
       // Strongly consistent, so a fetch sees a message written a moment before it.
       ConsistentRead: true,
@@ -283,7 +286,8 @@ export class DynamoStore implements Store, ContactStore {
             await this.queryAll({
               TableName: this.table,
               KeyConditionExpression: 'PK = :device AND begins_with(SK, :message)',
-              FilterExpression: '#from = :from AND attribute_not_exists(delivered)',
+              // Not a lasting one, which has no expiry: a read receipt is never taken back (D26).
+              FilterExpression: '#from = :from AND attribute_not_exists(delivered) AND attribute_exists(expiresAt)',
               ExpressionAttributeNames: { '#from': 'from' }, // FROM is a reserved word
               ExpressionAttributeValues: { ':device': DEVICE(to), ':message': 'MSG#', ':from': from },
               ProjectionExpression: 'id',
@@ -297,8 +301,9 @@ export class DynamoStore implements Store, ContactStore {
             TableName: this.table,
             Key: messageKey(to, id),
             // Checked by DynamoDB at the moment of deleting, so a delivery that started
-            // since the query above still wins, and nobody deletes another's message.
-            ConditionExpression: '#from = :from AND attribute_not_exists(delivered)',
+            // since the query above still wins, nobody deletes another's message, and no
+            // one deletes a read receipt by naming it (D26).
+            ConditionExpression: '#from = :from AND attribute_not_exists(delivered) AND attribute_exists(expiresAt)',
             ExpressionAttributeNames: { '#from': 'from' },
             ExpressionAttributeValues: { ':from': from },
           }),

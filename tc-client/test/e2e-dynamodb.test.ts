@@ -5,17 +5,32 @@ import { generateIdentity, init, type Identity } from 'tc-crypto';
 import { startLocalServer, type LocalServer } from '../../ws-backend/lambdas/local/server';
 import { DynamoStore } from '../../ws-backend/lambdas/src/adapters/dynamodb-store';
 import { FakeDynamoDB } from '../../ws-backend/lambdas/test/fake-dynamodb';
-import { MemoryContactBook, NotAContact, ServerError, TcClient, type Contact, type Proximity } from '../src';
+import {
+  memorySentBook,
+  MemoryContactBook,
+  NotAContact,
+  ServerError,
+  TcClient,
+  type Contact,
+  type IncomingMessage,
+  type Proximity,
+  type ReadReceipt,
+  type SentBook,
+} from '../src';
 
 let server: LocalServer<DynamoStore>;
 let table: FakeDynamoDB;
 const clients: TcClient[] = [];
 const books = new Map<string, MemoryContactBook>();
 const bookOf = (id: Identity) => books.get(id.deviceId) ?? books.set(id.deviceId, new MemoryContactBook()).get(id.deviceId)!;
+// What each device sent, kept across its clients (D26).
+const sentBooks = new Map<string, SentBook>();
+const sentOf = (id: Identity) => sentBooks.get(id.deviceId) ?? sentBooks.set(id.deviceId, memorySentBook()).get(id.deviceId)!;
 const room = (value: string): Proximity => ({ announce: async () => ({ value, stop() {} }), sense: async () => value });
 
-async function connect(identity = generateIdentity()) {
-  const client = new TcClient(identity, server.url, bookOf(identity));
+async function connect(identity = generateIdentity(), onMessage?: (client: TcClient, m: IncomingMessage) => void) {
+  const client = new TcClient(identity, server.url, bookOf(identity), sentOf(identity));
+  if (onMessage) client.onMessage((m) => onMessage(client, m));
   clients.push(client);
   await client.connect();
   return { client, identity };
@@ -31,6 +46,7 @@ async function meet(a: Awaited<ReturnType<typeof connect>>, b: Awaited<ReturnTyp
 beforeAll(() => init());
 beforeEach(async () => {
   books.clear();
+  sentBooks.clear();
   table = new FakeDynamoDB(2);
   server = await startLocalServer(0, '127.0.0.1', { store: new DynamoStore('table', table) });
 });
@@ -93,5 +109,84 @@ describe('contacts on DynamoDB, end to end', () => {
     expect([...table.items.keys()].filter((k) => k.includes('|MSG#'))).toHaveLength(2);
     await alice.client.removeContact(bob.identity.deviceId);
     expect([...table.items.keys()].filter((k) => k.includes('|MSG#'))).toEqual([]);
+  });
+});
+
+describe('read receipts and "> delete" on DynamoDB, end to end (D26)', () => {
+  /** The receipts waiting for `to` in the table: lasting — no expiry — and not delivered. */
+  const waitingReceipts = (to: string) =>
+    [...table.items.values()].filter(
+      (item) =>
+        item.PK === `DEVICE#${to}` &&
+        String(item.SK).startsWith('MSG#') &&
+        !('expiresAt' in item) &&
+        !('ttl' in item) &&
+        item.delivered !== true,
+    );
+  const messagesFor = (to: string) =>
+    [...table.items.values()].filter((item) => item.PK === `DEVICE#${to}` && String(item.SK).startsWith('MSG#'));
+
+  /** Alice and bob meet; alice writes `texts` and goes — until the server no longer has her. */
+  async function aliceWritesAndGoes(...texts: string[]) {
+    const alice = await connect();
+    const bob = await connect();
+    await meet(alice, bob);
+    await bob.client.close();
+    const sent: string[] = [];
+    for (const text of texts) sent.push((await alice.client.send(bob.identity.deviceId, text)).messageId);
+    await alice.client.close();
+    await expect.poll(() => server.store.listConnections(alice.identity.deviceId)).toEqual([]);
+    return { alice: alice.identity, bob: bob.identity, sent };
+  }
+  async function aliceBack(alice: Identity) {
+    const client = new TcClient(alice, server.url, bookOf(alice), sentOf(alice));
+    clients.push(client);
+    const reads: ReadReceipt[] = [];
+    const messages: string[] = [];
+    client.onRead((r) => reads.push(r));
+    client.onMessage((m) => messages.push(m.text));
+    await client.connect();
+    await client.syncContacts();
+    return { messages, ids: () => reads.flatMap((r) => r.messages.map((m) => m.id)) };
+  }
+  const readsAll = (client: TcClient, m: IncomingMessage) => void client.markRead(m.from, [m.id]);
+
+  it('the scenario: B read A’s message, A is offline, B types "> delete" — A still learns it', async () => {
+    const { alice, bob, sent } = await aliceWritesAndGoes('dinner on friday?');
+    const { client } = await connect(bob, readsAll);
+    await expect.poll(() => waitingReceipts(alice.deviceId)).toHaveLength(1);
+    client.unsend(alice.deviceId);
+    await client.syncContacts();
+    expect(waitingReceipts(alice.deviceId)).toHaveLength(1);
+    const back = await aliceBack(alice);
+    await expect.poll(back.ids).toEqual(sent);
+    await expect.poll(() => messagesFor(alice.deviceId)).toEqual([]); // collected: gone
+  });
+
+  it('B cannot take it back by naming it either', async () => {
+    const { alice, bob, sent } = await aliceWritesAndGoes('dinner on friday?');
+    const { client } = await connect(bob, readsAll);
+    await expect.poll(() => waitingReceipts(alice.deviceId)).toHaveLength(1);
+    const receiptId = waitingReceipts(alice.deviceId)[0]!.id as string;
+    client.unsend(alice.deviceId, receiptId);
+    await client.syncContacts();
+    expect(waitingReceipts(alice.deviceId).map((item) => item.id)).toEqual([receiptId]);
+    const back = await aliceBack(alice);
+    await expect.poll(back.ids).toEqual(sent);
+  });
+
+  it('takes back B’s waiting messages in the same "> delete", and only those', async () => {
+    const { alice, bob, sent } = await aliceWritesAndGoes('one', 'two');
+    const { client } = await connect(bob, readsAll);
+    await expect.poll(() => waitingReceipts(alice.deviceId).length).toBeGreaterThan(0);
+    await client.send(alice.deviceId, 'oops');
+    client.unsend(alice.deviceId);
+    await client.syncContacts();
+    expect(messagesFor(alice.deviceId).every((item) => !('expiresAt' in item))).toBe(true);
+    const back = await aliceBack(alice);
+    // One receipt per message here, sent within the same second: DynamoDB lists those in
+    // either order (D16), so which comes first is not the point.
+    await expect.poll(() => back.ids().sort()).toEqual([...sent].sort());
+    expect(back.messages).toEqual([]);
   });
 });

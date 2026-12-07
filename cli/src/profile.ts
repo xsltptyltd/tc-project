@@ -1,10 +1,12 @@
 // A local profile: ./.tc/<name>.json, unencrypted — fine for trying things out, not for
 // real use. It holds the identity, once set the initials, and the contact book: the keys
-// met in person (D20). On the phone the same things live in the platform's secure
-// storage instead (mobile-app/src/identity.ts).
+// met in person (D20). Beside it, ./.tc/<name>.sent.json: what it sent, and to whom —
+// message ids, receivers and times, never text — the only messages a read receipt is
+// believed for (D26). On the phone the same things live in the platform's secure
+// storage instead (mobile-app/src/identity.ts, mobile-app/src/contact-book.ts).
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { labelFor, type Contact, type ContactBook } from 'tc-client';
+import { labelFor, storedSentBook, type Contact, type ContactBook, type KeyValueStorage, type SentBook } from 'tc-client';
 import type { Identity } from 'tc-crypto';
 import { InitialsSchema, type Initials } from 'tc-protocol';
 
@@ -63,9 +65,40 @@ export class Profiles {
     this.write(name, { ...identity, ...extra });
   }
 
-  /** Deletes a profile: its keys, initials and contacts. */
+  /** Deletes a profile: its keys, initials and contacts, and its record of what it sent. */
   remove(name: string): void {
     rmSync(this.path(name), { force: true });
+    rmSync(this.sentPath(name), { force: true });
+  }
+
+  sentPath(name: string): string {
+    return join(this.dir, `${name}.sent.json`);
+  }
+
+  /**
+   * What the profile sent, and to whom (D26), kept in its own file: read receipts may
+   * come days later, to another run of the CLI. Read afresh each time: a chat and a
+   * `send-file` run beside it write the same file.
+   */
+  sentBook(name: string): SentBook {
+    return storedSentBook(this.fileStorage(this.sentPath(name)), { shared: true });
+  }
+
+  /** A JSON file of keys and values, read and written whole each time. */
+  private fileStorage(path: string): KeyValueStorage {
+    const read = (): Record<string, string> => (existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {});
+    const write = (values: Record<string, string>) => {
+      mkdirSync(this.dir, { recursive: true });
+      writeFileSync(path, JSON.stringify(values), { mode: 0o600 });
+    };
+    return {
+      get: async (key) => read()[key] ?? null,
+      set: async (key, value) => write({ ...read(), [key]: value }),
+      delete: async (key) => {
+        const { [key]: _gone, ...rest } = read();
+        write(rest);
+      },
+    };
   }
 
   setInitials(name: string, initials: Initials): Profile {

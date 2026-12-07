@@ -2,6 +2,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import WebSocket, { WebSocketServer } from 'ws';
 import {
+  decryptFrom,
   encryptFor,
   generateIdentity,
   init,
@@ -24,7 +25,12 @@ import {
   type IncomingMessage,
   type Contact,
   type Proximity,
+  type ReadReceipt,
+  type DownloadReceipt,
+  memorySentBook,
+  type SentBook,
 } from '../src';
+import { READ_MAX_IDS, type DeviceId, type Envelope, type ReadPayload } from 'tc-protocol';
 
 let server: LocalServer;
 const clients: TcClient[] = [];
@@ -34,9 +40,14 @@ const books = new Map<string, MemoryContactBook>();
 const bookOf = (identity: Identity) =>
   books.get(identity.deviceId) ?? books.set(identity.deviceId, new MemoryContactBook()).get(identity.deviceId)!;
 
-/** A client for `identity`, with that identity's contact book. */
+// And what each sent, and to whom, kept across its clients as a device keeps it (D26).
+const sentBooks = new Map<string, SentBook>();
+const sentBookOf = (identity: Identity) =>
+  sentBooks.get(identity.deviceId) ?? sentBooks.set(identity.deviceId, memorySentBook()).get(identity.deviceId)!;
+
+/** A client for `identity`, with that identity's contact book and record of what it sent. */
 function clientFor(identity: Identity, url = server.url): TcClient {
-  return new TcClient(identity, url, bookOf(identity));
+  return new TcClient(identity, url, bookOf(identity), sentBookOf(identity));
 }
 
 async function connect(identity = generateIdentity()) {
@@ -74,6 +85,7 @@ const nextMessage = (client: TcClient) =>
 beforeAll(() => init());
 beforeEach(async () => {
   books.clear();
+  sentBooks.clear();
   server = await startLocalServer();
 });
 afterEach(async () => {
@@ -178,7 +190,8 @@ describe('end to end', () => {
     // Something new, to know that the fetch has been answered by the time it arrives.
     await alice.client.send(bob.deviceId, 'new');
     await expect.poll(() => secondTime).toEqual(['new']);
-    expect(server.store.messages.size).toBe(0);
+    // The acknowledgement goes after the message is shown: wait for the server to have it.
+    await expect.poll(() => server.store.messages.size).toBe(0);
   });
 
   it('deletes a message nobody received once its lifetime is over, in real time', async () => {
@@ -628,6 +641,336 @@ describe('removing a contact, end to end', () => {
   });
 });
 
+describe('read receipts, end to end (D26)', () => {
+  /** Every envelope the backend is given to keep, as it is given it. */
+  function recordStored(): Envelope[] {
+    const stored: Envelope[] = [];
+    const put = server.store.putMessage.bind(server.store);
+    server.store.putMessage = async (envelope) => {
+      stored.push(structuredClone(envelope));
+      await put(envelope);
+    };
+    return stored;
+  }
+  const nowSeconds = () => Math.floor(Date.now() / 1000);
+  const idsOf = (receipts: ReadReceipt[]) => receipts.flatMap((r) => r.messages.map((m) => m.id));
+
+  it('tells the sender its message was read, in a message only the sender can read', async () => {
+    const alice = await connect();
+    const bob = await connect();
+    befriend(alice.identity, bob.identity);
+    const stored = recordStored();
+    const reads: ReadReceipt[] = [];
+    const toAlice: IncomingMessage[] = [];
+    alice.client.onRead((r) => reads.push(r));
+    alice.client.onMessage((m) => toAlice.push(m));
+    // Bob has seen it as soon as he has it, as in the terminal.
+    bob.client.onMessage((m) => void bob.client.markRead(m.from, [m.id]));
+
+    const before = nowSeconds();
+    const { messageId } = await alice.client.send(bob.identity.deviceId, 'see you at 8');
+
+    await expect.poll(() => reads.length).toBe(1);
+    expect(reads[0]).toMatchObject({ from: bob.identity.deviceId, name: 'XX', messages: [{ id: messageId }] });
+    expect(reads[0]!.messages[0]!.sentAt).toBeGreaterThanOrEqual(before);
+    expect(reads[0]!.messages[0]!.sentAt).toBeLessThanOrEqual(nowSeconds());
+    expect(toAlice).toEqual([]); // a receipt is not a message
+    // Both acknowledged, so both gone from the backend.
+    await expect.poll(() => server.store.messages.size).toBe(0);
+
+    // To the backend, the receipt is a message from Bob to Alice asked to last: no
+    // expiry. Nothing in it is readable, not even the id of the message it is about.
+    expect(stored).toHaveLength(2);
+    const [message, receipt] = stored;
+    expect(message!.expiresAt).toBeDefined();
+    expect(receipt!.expiresAt).toBeUndefined();
+    expect(Object.keys(receipt!).sort()).toEqual(Object.keys(message!).filter((k) => k !== 'expiresAt').sort());
+    expect(receipt).toMatchObject({ from: bob.identity.deviceId, to: alice.identity.deviceId });
+    expect(JSON.stringify(receipt)).not.toContain(messageId);
+    expect(JSON.stringify(receipt)).not.toContain('read');
+  });
+
+  it('reports only what was seen: a message not marked read stays unreported', async () => {
+    const alice = await connect();
+    const bob = await connect();
+    befriend(alice.identity, bob.identity);
+    const reads: ReadReceipt[] = [];
+    alice.client.onRead((r) => reads.push(r));
+    const received: IncomingMessage[] = [];
+    bob.client.onMessage((m) => received.push(m));
+
+    const first = await alice.client.send(bob.identity.deviceId, 'one');
+    const second = await alice.client.send(bob.identity.deviceId, 'two');
+    const third = await alice.client.send(bob.identity.deviceId, 'three');
+    await expect.poll(() => received.length).toBe(3);
+    // Received, and acknowledged — but on the phone, only two were on screen.
+    await bob.client.markRead(alice.identity.deviceId, [third.messageId, first.messageId]);
+
+    await expect.poll(() => idsOf(reads)).toEqual([third.messageId, first.messageId]);
+    await bob.client.markRead(alice.identity.deviceId, [second.messageId]);
+    await expect.poll(() => idsOf(reads)).toEqual([third.messageId, first.messageId, second.messageId]);
+  });
+
+  it('goes both ways, and a receipt is never answered with one: no loop between two devices', async () => {
+    const alice = await connect();
+    const bob = await connect();
+    befriend(alice.identity, bob.identity);
+    const stored = recordStored();
+    const reads = { alice: [] as ReadReceipt[], bob: [] as ReadReceipt[] };
+    for (const [name, side] of [['alice', alice], ['bob', bob]] as const) {
+      side.client.onMessage((m) => void side.client.markRead(m.from, [m.id]));
+      side.client.onRead((r) => reads[name].push(r));
+    }
+
+    const fromAlice = await alice.client.send(bob.identity.deviceId, 'hi bob');
+    const fromBob = await bob.client.send(alice.identity.deviceId, 'hi alice');
+
+    const both = () => ({ alice: idsOf(reads.alice), bob: idsOf(reads.bob) });
+    await expect.poll(both).toEqual({ alice: [fromAlice.messageId], bob: [fromBob.messageId] });
+    await expect.poll(() => server.store.messages.size).toBe(0);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(both()).toEqual({ alice: [fromAlice.messageId], bob: [fromBob.messageId] }); // nothing more
+    // Two messages and two receipts passed through the backend, and that was all.
+    expect(stored.map((e) => (e.expiresAt === undefined ? 'receipt' : 'message')).sort()).toEqual([
+      'message',
+      'message',
+      'receipt',
+      'receipt',
+    ]);
+  });
+
+  it('waits for a sender who is away past a message’s lifetime, and is recognised by the device’s record', { timeout: 20_000 }, async () => {
+    // Messages last 2 seconds here instead of a day: the receipt must outlast them.
+    await server.close();
+    server = await startLocalServer(0, '127.0.0.1', { messageTtlSeconds: 2 });
+    const alice = await connect();
+    const bob = generateIdentity();
+    befriend(alice.identity, bob);
+    const before = nowSeconds();
+    const { messageId } = await alice.client.send(bob.deviceId, 'are you there?');
+    await alice.client.close(); // alice is away — and the app that sent it is gone
+
+    const bobClient = clientFor(bob);
+    clients.push(bobClient);
+    bobClient.onMessage((m) => void bobClient.markRead(m.from, [m.id]));
+    await bobClient.connect();
+    // The receipt waits for Alice; so does an ordinary message, for a while.
+    await expect.poll(() => [...server.store.messages.values()].map((m) => m.to)).toEqual([alice.identity.deviceId]);
+    await bobClient.send(alice.identity.deviceId, 'ordinary, and it will not wait');
+    await new Promise((resolve) => setTimeout(resolve, 3500)); // past any message's lifetime
+    expect(server.store.messages.size).toBe(1); // the receipt, alone
+
+    // Alice is back, with a new app — and the record her device kept of what it sent.
+    const again = clientFor(alice.identity);
+    clients.push(again);
+    const reads: ReadReceipt[] = [];
+    const messages: IncomingMessage[] = [];
+    again.onRead((r) => reads.push(r));
+    again.onMessage((m) => messages.push(m));
+    await again.connect();
+    await expect.poll(() => reads.length).toBe(1);
+    expect(reads[0]).toMatchObject({ from: bob.deviceId, name: 'XX', messages: [{ id: messageId }] });
+    expect(reads[0]!.messages[0]!.sentAt).toBeGreaterThanOrEqual(before);
+    expect(messages).toEqual([]); // the ordinary message expired; nothing else came
+    await expect.poll(() => server.store.messages.size).toBe(0); // acknowledged: gone
+  });
+
+  it('stays on the server for an app that is not listening for receipts, until one is', async () => {
+    const alice = await connect();
+    const bob = await connect();
+    befriend(alice.identity, bob.identity);
+    bob.client.onMessage((m) => void bob.client.markRead(m.from, [m.id]));
+    const { messageId } = await alice.client.send(bob.identity.deviceId, 'hello');
+    await alice.client.close();
+    await expect.poll(() => [...server.store.messages.values()].map((m) => m.to)).toEqual([alice.identity.deviceId]);
+
+    // Like `cli contacts`: connects, listens to nothing.
+    const quick = clientFor(alice.identity);
+    clients.push(quick);
+    await quick.connect();
+    await quick.syncContacts(); // a round trip: the fetch has been answered by now
+    await quick.close();
+    expect(server.store.messages.size).toBe(1);
+
+    const chat = clientFor(alice.identity);
+    clients.push(chat);
+    const reads: ReadReceipt[] = [];
+    chat.onRead((r) => reads.push(r));
+    await chat.connect();
+    await expect.poll(() => idsOf(reads)).toEqual([messageId]);
+  });
+
+  it('is deleted, waiting or not, when the two stop being contacts', async () => {
+    const alice = await connect();
+    const bob = await connect();
+    befriend(alice.identity, bob.identity);
+    bob.client.onMessage((m) => void bob.client.markRead(m.from, [m.id]));
+    await alice.client.send(bob.identity.deviceId, 'hello');
+    await alice.client.close();
+    await expect.poll(() => server.store.messages.size).toBe(1);
+    await bob.client.removeContact(alice.identity.deviceId);
+    expect(server.store.messages.size).toBe(0);
+  });
+
+  describe('and "> delete": the reader cannot take back having read', () => {
+    // Each of these makes sure alice is gone — for the server, not just her app — before
+    // bob reads: otherwise the receipt is handed to her last connection as it closes, is
+    // delivered, and no "> delete" could have touched it anyway.
+    const receiptsFor = (to: string) =>
+      [...server.store.messages.values()].filter((m) => m.to === to && m.expiresAt === undefined);
+    /** Waiting, and still deletable by an unsend if unsend deleted receipts: never delivered. */
+    const waitingUndelivered = (to: string) =>
+      receiptsFor(to).filter((m) => !server.store.delivered.has(m.id)).map((m) => m.id);
+    /** Alice writes `texts` to bob, and goes — until the server no longer has her. */
+    async function aliceWritesAndGoes(...texts: string[]) {
+      const alice = await connect();
+      const bob = generateIdentity();
+      befriend(alice.identity, bob);
+      const sent: string[] = [];
+      for (const text of texts) sent.push((await alice.client.send(bob.deviceId, text)).messageId);
+      await alice.client.close();
+      await expect.poll(() => server.store.listConnections(alice.identity.deviceId)).toEqual([]);
+      return { alice: alice.identity, bob, sent };
+    }
+    /** Bob connects, with `onMessage` as his app has it. */
+    async function bobConnects(bob: Identity, onMessage: (client: TcClient, m: IncomingMessage) => void) {
+      const client = clientFor(bob);
+      clients.push(client);
+      client.onMessage((m) => onMessage(client, m));
+      await client.connect();
+      return client;
+    }
+    const readsAll = (client: TcClient, m: IncomingMessage) => void client.markRead(m.from, [m.id]);
+    /** Alice comes back: what she is told was read, and what she is given to read. */
+    async function aliceBack(alice: Identity) {
+      const client = clientFor(alice);
+      clients.push(client);
+      const reads: ReadReceipt[] = [];
+      const messages: string[] = [];
+      client.onRead((r) => reads.push(r));
+      client.onMessage((m) => messages.push(m.text));
+      await client.connect();
+      await client.syncContacts(); // a round trip: the fetch has been answered by now
+      return { reads, messages, ids: () => idsOf(reads) };
+    }
+
+    it('the scenario: B read A’s message, A is offline, B types "> delete" — A still learns it', async () => {
+      const { alice, bob, sent } = await aliceWritesAndGoes('dinner on friday?');
+      const bobClient = await bobConnects(bob, readsAll);
+      await expect.poll(() => waitingUndelivered(alice.deviceId)).toHaveLength(1);
+      bobClient.unsend(alice.deviceId); // what "> delete" does
+      await bobClient.syncContacts(); // a round trip: the unsend has been handled
+      expect(waitingUndelivered(alice.deviceId)).toHaveLength(1);
+      const back = await aliceBack(alice);
+      await expect.poll(back.ids).toEqual(sent);
+    });
+
+    it('B cannot take it back by naming it either', async () => {
+      const { alice, bob, sent } = await aliceWritesAndGoes('dinner on friday?');
+      const bobClient = await bobConnects(bob, readsAll);
+      await expect.poll(() => waitingUndelivered(alice.deviceId)).toHaveLength(1);
+      const [receiptId] = waitingUndelivered(alice.deviceId);
+      bobClient.unsend(alice.deviceId, receiptId);
+      await bobClient.syncContacts();
+      expect(waitingUndelivered(alice.deviceId)).toEqual([receiptId]);
+      const back = await aliceBack(alice);
+      await expect.poll(back.ids).toEqual(sent);
+    });
+
+    it('whatever the order: "> delete" typed the moment the message is read, and again after', async () => {
+      const { alice, bob, sent } = await aliceWritesAndGoes('quick');
+      const bobClient = await bobConnects(bob, (client, m) => {
+        void client.markRead(m.from, [m.id]);
+        client.unsend(m.from); // on its way before the receipt is
+      });
+      await expect.poll(() => waitingUndelivered(alice.deviceId)).toHaveLength(1);
+      bobClient.unsend(alice.deviceId); // and after it
+      await bobClient.syncContacts();
+      expect(waitingUndelivered(alice.deviceId)).toHaveLength(1);
+      const back = await aliceBack(alice);
+      await expect.poll(back.ids).toEqual(sent);
+    });
+
+    it('still takes back B’s own waiting messages in the same "> delete" — only the receipt stays', async () => {
+      const { alice, bob, sent } = await aliceWritesAndGoes('dinner on friday?');
+      const bobClient = await bobConnects(bob, readsAll);
+      await expect.poll(() => waitingUndelivered(alice.deviceId)).toHaveLength(1);
+      await bobClient.send(alice.deviceId, 'oops, wrong person');
+      await bobClient.send(alice.deviceId, 'ignore that');
+      expect([...server.store.messages.values()].filter((m) => m.to === alice.deviceId)).toHaveLength(3);
+      bobClient.unsend(alice.deviceId);
+      await bobClient.syncContacts();
+      expect([...server.store.messages.values()].filter((m) => m.to === alice.deviceId)).toHaveLength(1);
+      const back = await aliceBack(alice);
+      await expect.poll(back.ids).toEqual(sent);
+      expect(back.messages).toEqual([]); // the messages were taken back
+    });
+
+    it('keeps several receipts through several deletes, each reported once', async () => {
+      const { alice, bob, sent } = await aliceWritesAndGoes('one', 'two', 'three');
+      const received: IncomingMessage[] = [];
+      const bobClient = await bobConnects(bob, (_client, m) => received.push(m));
+      await expect.poll(() => received.length).toBe(3);
+      for (const m of received) {
+        await bobClient.markRead(alice.deviceId, [m.id]);
+        bobClient.unsend(alice.deviceId);
+        bobClient.unsend(alice.deviceId, waitingUndelivered(alice.deviceId).at(-1));
+      }
+      await bobClient.syncContacts();
+      expect(waitingUndelivered(alice.deviceId)).toHaveLength(3);
+      const back = await aliceBack(alice);
+      await expect.poll(back.ids).toEqual(sent);
+    });
+
+    it('keeps them from a reader who deletes on every connection, across reconnections', async () => {
+      const { alice, bob, sent } = await aliceWritesAndGoes('one', 'two');
+      const first = await bobConnects(bob, (client, m) => {
+        if (m.text === 'one') void client.markRead(m.from, [m.id]);
+      });
+      await expect.poll(() => waitingUndelivered(alice.deviceId)).toHaveLength(1);
+      first.unsend(alice.deviceId);
+      await first.syncContacts();
+      await first.close();
+      // 'two' was acknowledged but not read; reading it now is not possible on a new
+      // client (D26) — what matters is that the first receipt outlives every delete
+      const second = await bobConnects(bob, () => {});
+      second.unsend(alice.deviceId);
+      await second.syncContacts();
+      const back = await aliceBack(alice);
+      await expect.poll(back.ids).toEqual([sent[0]]);
+    });
+
+    it('on the phone too: read later, once on screen, then "Take back" — the receipt stays', async () => {
+      const { alice, bob, sent } = await aliceWritesAndGoes('see you');
+      const received: IncomingMessage[] = [];
+      const phone = await bobConnects(bob, (_client, m) => received.push(m)); // acknowledged, not read
+      await expect.poll(() => received.length).toBe(1);
+      expect(receiptsFor(alice.deviceId)).toEqual([]);
+      await new Promise((resolve) => setTimeout(resolve, 100)); // the chat is opened a little later
+      await phone.markRead(alice.deviceId, [received[0]!.id]); // on screen
+      expect(waitingUndelivered(alice.deviceId)).toHaveLength(1);
+      phone.unsend(alice.deviceId); // "Take back"
+      await phone.syncContacts();
+      expect(waitingUndelivered(alice.deviceId)).toHaveLength(1);
+      const back = await aliceBack(alice);
+      await expect.poll(back.ids).toEqual(sent);
+    });
+  });
+
+  it('cannot be sent to someone who is no longer a contact', async () => {
+    const alice = await connect();
+    const bob = await connect();
+    befriend(alice.identity, bob.identity);
+    const received = nextMessage(bob.client);
+    await alice.client.send(bob.identity.deviceId, 'bye');
+    const message = await received;
+    await alice.client.removeContact(bob.identity.deviceId);
+    await expect.poll(() => bookOf(bob.identity).contacts.size).toBe(0);
+
+    await expect(bob.client.markRead(alice.identity.deviceId, [message.id])).rejects.toBeInstanceOf(NotAContact);
+  });
+});
+
 describe('client', () => {
   // Stands in for the server, to produce situations the real one only hits by timing.
   async function fakeServer(onFrame: (frame: string, socket: WebSocket) => void) {
@@ -785,6 +1128,633 @@ describe('client', () => {
     } finally {
       await fake.close();
     }
+  });
+
+  describe('read receipts (D26)', () => {
+    /** A receipt from `from` to bob, naming `ids`, sent lasting: no expiry. */
+    const receipt = (id: string, ids: string[], from = alice) => {
+      const event = envelope(id, encryptFor(from, bob.deviceId, { v: 1, type: 'read', ids }));
+      const { expiresAt: _lasting, ...rest } = event.envelope;
+      return { ...event, envelope: { ...rest, from: from.deviceId } };
+    };
+    /** A message from `from` to bob. */
+    const messageFrom = (from: Identity, id: string) => {
+      const event = envelope(id, encryptFor(from, bob.deviceId, { v: 1, text: id }));
+      return { ...event, envelope: { ...event.envelope, from: from.deviceId } };
+    };
+    /** Answers each `send` with ids s1, s2, …; `push` sends events to the client. */
+    async function answeringServer() {
+      let sends = 0;
+      let socket: WebSocket | undefined;
+      const fake = await fakeServer((frame, from) => {
+        socket = from;
+        if (JSON.parse(frame).action === 'send') from.send(JSON.stringify({ type: 'sent', messageId: `s${++sends}` }));
+      });
+      // Once the client's first frame (`fetch`) is in, the server can write to it — on its
+      // latest connection, once it has one open.
+      const push = async (...events: object[]) => {
+        await expect.poll(() => socket?.readyState).toBe(WebSocket.OPEN);
+        for (const event of events) socket!.send(JSON.stringify(event));
+      };
+      return { ...fake, push };
+    }
+    const acks = (frames: string[]) =>
+      frames.map((f) => JSON.parse(f)).filter((f) => f.action === 'ack').map((f) => f.messageId);
+    const sends = (frames: string[]) => frames.map((f) => JSON.parse(f)).filter((f) => f.action === 'send');
+    const readBy = (receiver: Identity, frame: { ciphertext: string }) =>
+      decryptFrom(receiver, bob.deviceId, frame.ciphertext) as ReadPayload;
+    const reported = (receipts: ReadReceipt[]) => receipts.map((r) => [r.from, r.messages.map((m) => m.id)]);
+
+    /** Bob, connected to a fake server, listening for everything. */
+    async function bobOn(fake: Awaited<ReturnType<typeof answeringServer>>, sent: SentBook = sentBookOf(bob)) {
+      const client = new TcClient(bob, fake.url, bookOf(bob), sent);
+      const reads: ReadReceipt[] = [];
+      const messages: IncomingMessage[] = [];
+      client.onRead((r) => reads.push(r));
+      client.onMessage((m) => messages.push(m));
+      await client.connect();
+      return { client, reads, messages };
+    }
+
+    it('records each message it sends, and to whom — never a receipt', async () => {
+      const fake = await answeringServer();
+      try {
+        const { client } = await bobOn(fake);
+        await fake.push(envelope('m1'));
+        await expect.poll(() => acks(fake.frames)).toEqual(['m1']);
+        await client.send(alice.deviceId, 'a message'); // s1
+        await client.markRead(alice.deviceId, ['m1']); // s2: a receipt
+        const [message, sentReceipt] = sends(fake.frames);
+        expect(message.lasting).toBeUndefined();
+        expect(sentReceipt.lasting).toBe(true);
+        const book = sentBookOf(bob);
+        expect(await book.take(alice.deviceId, ['s1', 's2'])).toEqual([
+          { id: 's1', to: alice.deviceId, sentAt: expect.any(Number) },
+        ]);
+        await client.close();
+      } finally {
+        await fake.close();
+      }
+    });
+
+    it('believes a receipt only from someone in its own contact list — whatever the backend says', async () => {
+      const fake = await answeringServer();
+      try {
+        const { client, reads } = await bobOn(fake);
+        await client.send(alice.deviceId, 'to alice'); // s1
+        // carol is no contact of bob's; the backend delivers her receipt anyway
+        await fake.push(receipt('c1', ['s1'], carol), envelope('m1'));
+        await expect.poll(() => acks(fake.frames)).toEqual(['m1']); // carol's: not even acknowledged
+        expect(reads).toEqual([]);
+        // bob's record is untouched: alice's own receipt still counts
+        await fake.push(receipt('r1', ['s1']));
+        await expect.poll(() => reported(reads)).toEqual([[alice.deviceId, ['s1']]]);
+        await client.close();
+      } finally {
+        await fake.close();
+      }
+    });
+
+    it('C sends a receipt for a message A sent to B: nothing changes for A', async () => {
+      befriendLocally(bob, carol);
+      const fake = await answeringServer();
+      try {
+        const { client, reads, messages } = await bobOn(fake); // bob is A here
+        await client.send(alice.deviceId, 'to alice'); // s1, to alice (B)
+        await fake.push(receipt('c1', ['s1'], carol)); // carol (C), a contact, says she read it
+        await expect.poll(() => acks(fake.frames)).toEqual(['c1']);
+        expect(reads).toEqual([]);
+        expect(messages).toEqual([]);
+        // the record is still alice's: her receipt counts, once
+        await fake.push(receipt('r1', ['s1']));
+        await expect.poll(() => reported(reads)).toEqual([[alice.deviceId, ['s1']]]);
+        await client.close();
+      } finally {
+        await fake.close();
+      }
+    });
+
+    it('B sends a receipt for an id A never sent: nothing happens', async () => {
+      const fake = await answeringServer();
+      try {
+        const { client, reads, messages } = await bobOn(fake);
+        await client.send(alice.deviceId, 'the one real message'); // s1
+        await fake.push(receipt('r1', ['never-sent', 's999', 'm1']));
+        await expect.poll(() => acks(fake.frames)).toEqual(['r1']);
+        expect(reads).toEqual([]);
+        expect(messages).toEqual([]);
+        expect(sends(fake.frames)).toHaveLength(1); // bob sent nothing back
+        // and the real one is still there for a real receipt
+        await fake.push(receipt('r2', ['s1']));
+        await expect.poll(() => reported(reads)).toEqual([[alice.deviceId, ['s1']]]);
+        await client.close();
+      } finally {
+        await fake.close();
+      }
+    });
+
+    it('has no receipt for a receipt: a receipt’s id is not believed, nor reported as read', async () => {
+      const fake = await answeringServer();
+      try {
+        const { client, reads } = await bobOn(fake);
+        await fake.push(envelope('m1'));
+        await expect.poll(() => acks(fake.frames)).toEqual(['m1']);
+        await client.markRead(alice.deviceId, ['m1']); // bob's receipt: s1
+        // alice answers bob's receipt with a receipt naming it
+        await fake.push(receipt('r1', ['s1']));
+        await expect.poll(() => acks(fake.frames)).toEqual(['m1', 'r1']);
+        expect(reads).toEqual([]);
+        // and bob will not say he read alice's receipt
+        await client.markRead(alice.deviceId, ['r1']);
+        expect(sends(fake.frames)).toHaveLength(1);
+        await client.close();
+      } finally {
+        await fake.close();
+      }
+    });
+
+    it('ignores repeated receipts — the same one again, a new one naming the same id, after a restart', async () => {
+      const fake = await answeringServer();
+      try {
+        const first = await bobOn(fake);
+        await first.client.send(alice.deviceId, 'hello'); // s1
+        await fake.push(
+          receipt('r1', ['s1']),
+          receipt('r1', ['s1']), // the same receipt, live and fetched
+          receipt('r2', ['s1']), // another, naming it again
+        );
+        await expect.poll(() => acks(fake.frames)).toEqual(['r1', 'r2']);
+        expect(reported(first.reads)).toEqual([[alice.deviceId, ['s1']]]);
+        await first.client.close();
+
+        // The app restarted: a new client, the same record of what was sent.
+        const again = await bobOn(fake);
+        await fake.push(receipt('r3', ['s1']));
+        await expect.poll(() => acks(fake.frames)).toEqual(['r1', 'r2', 'r3']);
+        expect(again.reads).toEqual([]);
+        await again.client.close();
+      } finally {
+        await fake.close();
+      }
+    });
+
+    it('recognises, after a restart, a message sent before it — from the record the device kept', async () => {
+      const fake = await answeringServer();
+      try {
+        const first = await bobOn(fake);
+        await first.client.send(alice.deviceId, 'before the restart'); // s1
+        await first.client.close();
+        const again = await bobOn(fake);
+        await fake.push(receipt('r1', ['s1']));
+        await expect.poll(() => reported(again.reads)).toEqual([[alice.deviceId, ['s1']]]);
+        expect(again.reads[0]!.messages[0]!.sentAt).toBeGreaterThan(1_700_000_000);
+        await again.client.close();
+      } finally {
+        await fake.close();
+      }
+    });
+
+    it('forgets what it sent to a contact that ended: a receipt from them afterwards counts for nothing', async () => {
+      const fake = await fakeServer((frame, socket) => {
+        const action = JSON.parse(frame);
+        if (action.action === 'send') socket.send(JSON.stringify({ type: 'sent', messageId: 's1' }));
+        if (action.action === 'remove') socket.send(JSON.stringify({ type: 'removed', contact: action.contact }));
+      });
+      try {
+        const sent = sentBookOf(bob);
+        const client = clientFor(bob, fake.url);
+        await client.connect();
+        await client.send(alice.deviceId, 'hello');
+        await client.removeContact(alice.deviceId);
+        expect(await sent.take(alice.deviceId, ['s1'])).toEqual([]);
+        await client.close();
+      } finally {
+        await fake.close();
+      }
+    });
+
+    it('never answers a receipt, so two devices cannot bounce them back and forth', async () => {
+      befriendLocally(bob, carol);
+      const fake = await answeringServer();
+      try {
+        const { client } = await bobOn(fake);
+        await client.send(alice.deviceId, 'x'); // s1
+        // whatever comes — receipts for real ids, unknown ids, its own receipt ids — bob
+        // acknowledges and says nothing
+        await fake.push(
+          receipt('r1', ['s1']),
+          receipt('r2', ['s1', 'r1']),
+          receipt('r3', ['r2', 'r3']),
+          receipt('c1', ['s1'], carol),
+        );
+        await expect.poll(() => acks(fake.frames)).toEqual(['r1', 'r2', 'r3', 'c1']);
+        // an app that says everything it is shown is read, as the terminal does
+        client.onMessage((m) => void client.markRead(m.from, [m.id]));
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(sends(fake.frames)).toHaveLength(1); // only the message it sent
+        await client.close();
+      } finally {
+        await fake.close();
+      }
+    });
+
+    it('shows a message delivered again after a lost acknowledgement once, and says it read it once', async () => {
+      // Not the sender misbehaving: the network lost the acknowledgement, so the backend
+      // sends it again on the next connection.
+      const fake = await answeringServer();
+      try {
+        const client = new TcClient(bob, fake.url, bookOf(bob), sentBookOf(bob));
+        const shown: string[] = [];
+        client.onMessage((m) => {
+          shown.push(m.id);
+          void client.markRead(m.from, [m.id]);
+        });
+        await client.connect();
+        await fake.push(envelope('m1'));
+        await expect.poll(() => sends(fake.frames)).toHaveLength(1);
+        await client.close();
+        await client.connect();
+        await fake.push(envelope('m1'));
+        await expect.poll(() => acks(fake.frames)).toEqual(['m1', 'm1']);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(shown).toEqual(['m1']);
+        expect(sends(fake.frames)).toHaveLength(1);
+        await client.close();
+      } finally {
+        await fake.close();
+      }
+    });
+
+    it('leaves receipts on the backend when nobody listens for them', async () => {
+      const fake = await answeringServer();
+      try {
+        const client = clientFor(bob, fake.url);
+        client.onMessage(() => {});
+        await client.connect();
+        await fake.push(receipt('r1', ['s1']), envelope('m1'));
+        await expect.poll(() => acks(fake.frames)).toEqual(['m1']);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(acks(fake.frames)).toEqual(['m1']); // the receipt waits for a client that listens
+        await client.close();
+      } finally {
+        await fake.close();
+      }
+    });
+
+    it('does not show a message asked to last — only a receipt may — and lets it go', async () => {
+      const fake = await answeringServer();
+      try {
+        const { client, messages } = await bobOn(fake);
+        const { expiresAt: _none, ...forever } = envelope('m1').envelope;
+        await fake.push({ type: 'message', envelope: forever }, envelope('m2'));
+        await expect.poll(() => acks(fake.frames)).toEqual(['m1', 'm2']);
+        expect(messages.map((m) => m.id)).toEqual(['m2']);
+        await client.close();
+      } finally {
+        await fake.close();
+      }
+    });
+
+    it('says it read only what that contact sent it, each once, lasting, after acknowledging it', async () => {
+      befriendLocally(bob, carol);
+      const fake = await answeringServer();
+      try {
+        const { client } = await bobOn(fake);
+        await fake.push(envelope('m1'), envelope('m2'), messageFrom(carol, 'c1'));
+        await expect.poll(() => acks(fake.frames)).toEqual(['m1', 'm2', 'c1']);
+
+        await client.markRead(alice.deviceId, ['m2', 'm1', 'm2', 'not-received', 'c1']);
+        await client.markRead(alice.deviceId, ['m1']); // said already
+        await client.markRead(carol.deviceId, ['m1']); // alice's, not carol's
+        await client.markRead(alice.deviceId, []);
+
+        const sent = sends(fake.frames);
+        expect(sent).toHaveLength(1);
+        expect(sent[0]).toMatchObject({ to: alice.deviceId, lasting: true });
+        expect(readBy(alice, sent[0])).toEqual({ v: 1, type: 'read', ids: ['m2', 'm1'] });
+        // The acknowledgements went first.
+        const order = fake.frames.map((f) => JSON.parse(f).action);
+        expect(order.lastIndexOf('ack')).toBeLessThan(order.indexOf('send'));
+        await client.close();
+      } finally {
+        await fake.close();
+      }
+    });
+
+    it('keeps what it could not report, to report it later', async () => {
+      const fake = await answeringServer();
+      try {
+        const { client } = await bobOn(fake);
+        await fake.push(envelope('m1'));
+        await expect.poll(() => acks(fake.frames)).toEqual(['m1']);
+        await client.close();
+
+        await expect(client.markRead(alice.deviceId, ['m1'])).rejects.toThrow('not connected');
+        await client.connect();
+        await client.markRead(alice.deviceId, ['m1']);
+        const sent = sends(fake.frames);
+        expect(sent).toHaveLength(1);
+        expect(readBy(alice, sent[0])).toEqual({ v: 1, type: 'read', ids: ['m1'] });
+        await client.close();
+      } finally {
+        await fake.close();
+      }
+    });
+
+    // More than a receipt can name means more than a hundred messages, each decrypted by
+    // the client: TweetNaCl takes about 20 ms for one on a slow machine (D23's speed note).
+    it('splits a long receipt into several, each within what one can name', { timeout: 30_000 }, async () => {
+      const fake = await answeringServer();
+      try {
+        const { client } = await bobOn(fake);
+        const ids = Array.from({ length: READ_MAX_IDS + 20 }, (_, i) => `m${i}`);
+        const ciphertext = encryptFor(alice, bob.deviceId, { v: 1, text: 'one of many' }); // once: it is slow
+        await fake.push(...ids.map((id) => envelope(id, ciphertext)));
+        await expect.poll(() => acks(fake.frames).length, { timeout: 25_000 }).toBe(ids.length);
+
+        await client.markRead(alice.deviceId, ids);
+        const parts = sends(fake.frames).map((f) => readBy(alice, f).ids);
+        expect(parts.map((n) => n.length)).toEqual([READ_MAX_IDS, 20]);
+        expect(parts.flat()).toEqual(ids);
+        await client.close();
+      } finally {
+        await fake.close();
+      }
+    });
+
+    it('sends one message at a time, so that each answer is for the message it names', async () => {
+      // On AWS each frame is handled on its own, and `sent` carries only an id: two in
+      // flight could be answered the other way round, and a receipt mark the wrong line.
+      const held: Array<(id: string) => void> = [];
+      const fake = await fakeServer((frame, socket) => {
+        if (JSON.parse(frame).action === 'send') {
+          held.push((id) => socket.send(JSON.stringify({ type: 'sent', messageId: id })));
+        }
+      });
+      try {
+        const client = clientFor(bob, fake.url);
+        await client.connect();
+        const first = client.send(alice.deviceId, 'first');
+        const second = client.send(alice.deviceId, 'second');
+        await expect.poll(() => held.length).toBe(1);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(held).toHaveLength(1); // the second waits for the first's answer
+
+        held[0]!('id-1');
+        expect(await first).toEqual({ messageId: 'id-1' });
+        await expect.poll(() => held.length).toBe(2);
+        held[1]!('id-2');
+        expect(await second).toEqual({ messageId: 'id-2' });
+        const texts = sends(fake.frames).map((f) => (decryptFrom(alice, bob.deviceId, f.ciphertext) as { text: string }).text);
+        expect(texts).toEqual(['first', 'second']);
+        // …and each id is recorded for the message it names
+        const records = await sentBookOf(bob).take(alice.deviceId, ['id-1', 'id-2']);
+        expect(records.map((r) => r.id)).toEqual(['id-1', 'id-2']);
+        await client.close();
+      } finally {
+        await fake.close();
+      }
+    });
+
+    it('goes on sending after a message is refused, and records only what was accepted', async () => {
+      let refused = false;
+      const fake = await fakeServer((frame, socket) => {
+        if (JSON.parse(frame).action !== 'send') return;
+        if (!refused) {
+          refused = true;
+          socket.send(JSON.stringify({ type: 'error', code: 'not_a_contact' }));
+        } else socket.send(JSON.stringify({ type: 'sent', messageId: 'm2' }));
+      });
+      try {
+        const client = clientFor(bob, fake.url);
+        await client.connect();
+        const first = client.send(alice.deviceId, 'refused');
+        const second = client.send(alice.deviceId, 'accepted');
+        await expect(first).rejects.toEqual(new ServerError('not_a_contact'));
+        expect(await second).toEqual({ messageId: 'm2' });
+        expect((await sentBookOf(bob).take(alice.deviceId, ['m2'])).map((r) => r.id)).toEqual(['m2']);
+        await client.close();
+      } finally {
+        await fake.close();
+      }
+    });
+
+    describe('for files (D26)', () => {
+      const attachment = (n: number) => ({ id: `${n}`.padStart(43, 'F'), key: 'K'.repeat(43), check: 'C'.repeat(43), size: 10, name: `f${n}.png` });
+      /** A file receipt from `from` to bob. */
+      const downloaded = (id: string, ids: string[], from = alice) => {
+        const event = envelope(id, encryptFor(from, bob.deviceId, { v: 1, type: 'downloaded', ids }));
+        const { expiresAt: _lasting, ...rest } = event.envelope;
+        return { ...event, envelope: { ...rest, from: from.deviceId } };
+      };
+      /** A message carrying a file, from `from` to bob. */
+      const fileFrom = (from: Identity, id: string, n = 1) => {
+        const event = envelope(id, encryptFor(from, bob.deviceId, { v: 1, text: '', file: attachment(n) }));
+        return { ...event, envelope: { ...event.envelope, from: from.deviceId } };
+      };
+      /** Bob, listening for file receipts only. */
+      async function bobWatchingFiles(fake: Awaited<ReturnType<typeof answeringServer>>) {
+        const client = clientFor(bob, fake.url);
+        const got: DownloadReceipt[] = [];
+        const read: ReadReceipt[] = [];
+        client.onDownloaded((r) => got.push(r));
+        client.onRead((r) => read.push(r));
+        client.onMessage(() => {});
+        await client.connect();
+        return { client, got, read, files: () => got.map((r) => [r.from, r.files.map((f) => [f.id, f.fileId])]) };
+      }
+
+      it('records the file each message carried, and reports it — its id, not the receipt’s word — once downloaded', async () => {
+        const fake = await answeringServer();
+        try {
+          const { client, got, files } = await bobWatchingFiles(fake);
+          await client.send(alice.deviceId, 'a photo', attachment(1)); // s1
+          await fake.push(downloaded('d1', ['s1']));
+          await expect.poll(files).toEqual([[alice.deviceId, [['s1', attachment(1).id]]]]);
+          expect(got[0]).toMatchObject({ name: 'XX', files: [{ sentAt: expect.any(Number) }] });
+          await client.close();
+        } finally {
+          await fake.close();
+        }
+      });
+
+      it('keeps reading and downloading apart: one does not count as the other, each counts once', async () => {
+        const fake = await answeringServer();
+        try {
+          const { client, read, files } = await bobWatchingFiles(fake);
+          await client.send(alice.deviceId, 'a photo', attachment(1)); // s1
+          await client.send(alice.deviceId, 'just text'); // s2
+          await fake.push(
+            receipt('r1', ['s1']), // read
+            receipt('r2', ['s1']), // read again: nothing
+            downloaded('d1', ['s2']), // s2 carried no file: nothing
+          );
+          await expect.poll(() => acks(fake.frames)).toEqual(['r1', 'r2', 'd1']);
+          expect(reported(read)).toEqual([[alice.deviceId, ['s1']]]);
+          expect(files()).toEqual([]);
+          await fake.push(downloaded('d2', ['s1']), downloaded('d3', ['s1']), receipt('r3', ['s2']));
+          await expect.poll(() => acks(fake.frames)).toEqual(['r1', 'r2', 'd1', 'd2', 'd3', 'r3']);
+          expect(files()).toEqual([[alice.deviceId, [['s1', attachment(1).id]]]]);
+          expect(reported(read)).toEqual([[alice.deviceId, ['s1']], [alice.deviceId, ['s2']]]);
+          await client.close();
+        } finally {
+          await fake.close();
+        }
+      });
+
+      it('for a file shared by several — one key for all — counts each receiver only for their own copy, one by one', async () => {
+        befriendLocally(bob, carol);
+        const fake = await answeringServer();
+        try {
+          const { client, files } = await bobWatchingFiles(fake);
+          const shared = attachment(7);
+          await client.send(alice.deviceId, '', shared); // s1, alice's copy
+          await client.send(carol.deviceId, '', shared); // s2, carol's copy
+          // carol holds the same key and file id; she names alice's copy, the file's id, then her own
+          await fake.push(downloaded('c1', ['s1', shared.id], carol));
+          await expect.poll(() => acks(fake.frames)).toEqual(['c1']);
+          expect(files()).toEqual([]);
+          await fake.push(downloaded('c2', ['s2'], carol));
+          await expect.poll(files).toEqual([[carol.deviceId, [['s2', shared.id]]]]);
+          await fake.push(downloaded('a1', ['s1']));
+          await expect.poll(files).toEqual([
+            [carol.deviceId, [['s2', shared.id]]],
+            [alice.deviceId, [['s1', shared.id]]],
+          ]);
+          await client.close();
+        } finally {
+          await fake.close();
+        }
+      });
+
+      it('believes a file receipt only from its own contact list, and never for ids it did not send', async () => {
+        const fake = await answeringServer();
+        try {
+          const { client, files } = await bobWatchingFiles(fake);
+          await client.send(alice.deviceId, '', attachment(1)); // s1
+          await fake.push(downloaded('c1', ['s1'], carol), downloaded('d1', ['never-sent', 'm9']), envelope('m1'));
+          await expect.poll(() => acks(fake.frames)).toEqual(['d1', 'm1']); // carol's not even acknowledged
+          expect(files()).toEqual([]);
+          await fake.push(downloaded('d2', ['s1']));
+          await expect.poll(files).toEqual([[alice.deviceId, [['s1', attachment(1).id]]]]);
+          await client.close();
+        } finally {
+          await fake.close();
+        }
+      });
+
+      it('has no file receipt for a receipt, and never answers one', async () => {
+        const fake = await answeringServer();
+        try {
+          const { client, files } = await bobWatchingFiles(fake);
+          await fake.push(fileFrom(alice, 'm1'));
+          await expect.poll(() => acks(fake.frames)).toEqual(['m1']);
+          await client.markDownloaded(alice.deviceId, ['m1']); // s1: bob's file receipt
+          await fake.push(downloaded('d1', ['s1']), receipt('r1', ['s1']), downloaded('d2', ['d1', 'r1']));
+          await expect.poll(() => acks(fake.frames)).toEqual(['m1', 'd1', 'r1', 'd2']);
+          await client.markDownloaded(alice.deviceId, ['d1', 'd2', 'r1']);
+          await client.markRead(alice.deviceId, ['d1', 'd2']);
+          expect(files()).toEqual([]);
+          expect(sends(fake.frames)).toHaveLength(1);
+          await client.close();
+        } finally {
+          await fake.close();
+        }
+      });
+
+      it('says it downloaded only files that contact sent it, each once, lasting — and reading is another receipt', async () => {
+        befriendLocally(bob, carol);
+        const fake = await answeringServer();
+        try {
+          const { client } = await bobWatchingFiles(fake);
+          await fake.push(fileFrom(alice, 'm1', 1), envelope('m2'), fileFrom(carol, 'c1', 2));
+          await expect.poll(() => acks(fake.frames)).toEqual(['m1', 'm2', 'c1']);
+          await client.markDownloaded(alice.deviceId, ['m1', 'm2', 'c1', 'nope', 'm1']); // m2 had no file; c1 is carol's
+          await client.markDownloaded(alice.deviceId, ['m1']); // said already
+          await client.markRead(alice.deviceId, ['m1']); // reading is its own receipt
+          const sent = sends(fake.frames);
+          expect(sent.map((f) => [f.to, f.lasting])).toEqual([
+            [alice.deviceId, true],
+            [alice.deviceId, true],
+          ]);
+          expect(decryptFrom(alice, bob.deviceId, sent[0].ciphertext)).toEqual({ v: 1, type: 'downloaded', ids: ['m1'] });
+          expect(decryptFrom(alice, bob.deviceId, sent[1].ciphertext)).toEqual({ v: 1, type: 'read', ids: ['m1'] });
+          await client.close();
+        } finally {
+          await fake.close();
+        }
+      });
+
+      it('takes file receipts with either listener, and leaves them on the backend with none', async () => {
+        const fake = await answeringServer();
+        try {
+          const none = clientFor(bob, fake.url);
+          none.onMessage(() => {});
+          await none.connect();
+          await fake.push(downloaded('d1', ['s1']), envelope('m1'));
+          await expect.poll(() => acks(fake.frames)).toEqual(['m1']);
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          expect(acks(fake.frames)).toEqual(['m1']);
+          await none.close();
+
+          const readsOnly = clientFor(bob, fake.url);
+          readsOnly.onRead(() => {});
+          await readsOnly.connect();
+          await fake.push(downloaded('d1', ['s1']));
+          await expect.poll(() => acks(fake.frames)).toEqual(['m1', 'd1']);
+          await readsOnly.close();
+        } finally {
+          await fake.close();
+        }
+      });
+
+      it('recognises a file sent before a restart, from the device’s record', async () => {
+        const fake = await answeringServer();
+        try {
+          const first = await bobWatchingFiles(fake);
+          await first.client.send(alice.deviceId, '', attachment(3)); // s1
+          await first.client.close();
+          const again = await bobWatchingFiles(fake);
+          await fake.push(downloaded('d1', ['s1']));
+          await expect.poll(again.files).toEqual([[alice.deviceId, [['s1', attachment(3).id]]]]);
+          await again.client.close();
+        } finally {
+          await fake.close();
+        }
+      });
+
+      it('after a contact ends, says nothing either way: no file receipt sent, none reported', async () => {
+        const fake = await fakeServer((frame, socket) => {
+          const action = JSON.parse(frame);
+          if (action.action === 'fetch') socket.send(JSON.stringify(fileFrom(alice, 'm1')));
+          if (action.action === 'send') socket.send(JSON.stringify({ type: 'sent', messageId: 's1' }));
+          if (action.action === 'remove') socket.send(JSON.stringify({ type: 'removed', contact: action.contact }));
+        });
+        try {
+          const client = clientFor(bob, fake.url);
+          const got: DownloadReceipt[] = [];
+          const read: ReadReceipt[] = [];
+          client.onDownloaded((r) => got.push(r));
+          client.onRead((r) => read.push(r));
+          client.onMessage(() => {});
+          await client.connect();
+          await expect.poll(() => fake.frames.filter((f) => f.includes('"ack"'))).toHaveLength(1);
+          await client.send(alice.deviceId, '', attachment(1)); // s1, sent to alice
+          await client.removeContact(alice.deviceId);
+          // bob has alice's file, and reads her message — but they are no longer contacts
+          await expect(client.markDownloaded(alice.deviceId, ['m1'])).rejects.toBeInstanceOf(NotAContact);
+          await expect(client.markRead(alice.deviceId, ['m1'])).rejects.toBeInstanceOf(NotAContact);
+          expect(fake.frames.filter((f) => f.includes('"send"'))).toHaveLength(1); // only the file message
+          // what bob sent alice is forgotten: nothing of hers could count any more
+          expect(await sentBookOf(bob).take(alice.deviceId, ['s1'], 'downloaded')).toEqual([]);
+          expect(got).toEqual([]);
+          expect(read).toEqual([]);
+          await client.close();
+        } finally {
+          await fake.close();
+        }
+      });
+    });
   });
 
   describe('when the backend lies about an invitation', () => {

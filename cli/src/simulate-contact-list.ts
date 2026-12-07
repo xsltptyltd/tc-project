@@ -14,19 +14,14 @@
 // same network again. The server needs to be running (npm run dev:server), and keeps the
 // contacts in memory: restart it, and it no longer has them — the lists stay (D21), but
 // nothing can be sent until this is run again.
-import { join } from 'node:path';
-import { generateIdentity, init } from 'tc-crypto';
-import { AliasRefused, ContactList, ServerError, TcClient, textInvitationCodec, type Contact } from 'tc-client';
-import type { Initials } from 'tc-protocol';
+import { AliasRefused, ContactList, ServerError, type Contact } from 'tc-client';
 import { contactLines } from './listing';
-import { Profiles } from './profile';
+import type { Profiles } from './profile';
 import { random } from './random';
 import { roomProximity } from './room';
+import { Crowd, makeProfiles, prepare, runAsCommand, simulationOptions, type Person } from './simulation';
 
-export interface Person {
-  name: string;
-  initials: Initials;
-}
+export type { Person } from './simulation';
 
 // Initials that collide, as real ones do.
 const PEOPLE: Person[] = [
@@ -61,22 +56,6 @@ const ALIASES = [
 const TARGET_CONTACTS = 60;
 const MAX_ATTEMPTS = 200;
 
-function fail(message: string): never {
-  console.error(message);
-  process.exit(1);
-}
-
-function options() {
-  const args = process.argv.slice(2);
-  const seedAt = args.indexOf('--seed');
-  const seed = seedAt === -1 ? Math.floor(Math.random() * 1_000_000) : Number(args[seedAt + 1]);
-  if (!Number.isInteger(seed) || seed < 0) fail('--seed takes a whole number');
-  const known = new Set(['--seed', '--replace', String(args[seedAt + 1])]);
-  const unknown = args.filter((a) => !known.has(a));
-  if (unknown.length) fail(`usage: npm run simulate-contact-list [-- --seed <n>] [-- --replace]\nunknown: ${unknown.join(' ')}`);
-  return { seed, replace: args.includes('--replace') };
-}
-
 export interface SimulationResult {
   people: Person[];
   made: number;
@@ -88,25 +67,8 @@ export interface SimulationResult {
 }
 
 async function main(): Promise<void> {
-  const { seed, replace } = options();
-  const url = process.env.TC_URL ?? 'ws://127.0.0.1:8787';
-  const profiles = new Profiles(join(process.cwd(), '.tc'));
-
-  // Never overwrite a profile made by hand without being told to.
-  const own = PEOPLE.filter((p) => profiles.exists(p.name) && !profiles.load(p.name).simulated).map((p) => p.name);
-  if (own.length && !replace) {
-    fail(
-      `these profiles exist and were not made by the simulation: ${own.join(', ')}\n` +
-        `run it with -- --replace to replace them (npm run simulate-contact-list -- --replace)`,
-    );
-  }
-
-  await init();
-  // Is the server there? Checked before any profile is touched.
-  const probe = new TcClient(generateIdentity(), url);
-  await probe.connect().catch(() => fail(`cannot reach the server at ${url} — start it first: npm run dev:server`));
-  await probe.close();
-
+  const { seed, replace } = simulationOptions('simulate-contact-list');
+  const { url, profiles } = await prepare('simulate-contact-list', PEOPLE, { replace });
   console.log(`seed ${seed} — the same network again: npm run simulate-contact-list -- --seed ${seed}`);
   const result = await simulate({ url, profiles, seed, log: console.log });
   if (result.oneSided || result.forged) process.exit(1);
@@ -128,27 +90,14 @@ export async function simulate({
   log?: (line: string) => void;
 }): Promise<SimulationResult> {
   const rng = random(seed);
-  for (const person of PEOPLE) {
-    profiles.remove(person.name);
-    profiles.create(person.name, generateIdentity(), { initials: person.initials, simulated: true });
-  }
+  makeProfiles(profiles, PEOPLE);
 
   // Everyone online, each with their own contact book — their profile file.
-  const clients = new Map<string, TcClient>();
-  const nextInvitee = new Map<string, Array<(contact: Contact) => void>>();
+  const crowd = new Crowd(profiles, url, PEOPLE);
   let forged = 0;
-  for (const person of PEOPLE) {
-    const client = new TcClient(profiles.load(person.name), url, profiles.contactBook(person.name));
-    const waiting: Array<(contact: Contact) => void> = [];
-    client.onInvitee((contact) => waiting.shift()?.(contact));
-    client.onForgedInvitee(() => forged++);
-    await client.connect();
-    clients.set(person.name, client);
-    nextInvitee.set(person.name, waiting);
-  }
-  const client = (person: Person) => clients.get(person.name)!;
+  for (const person of PEOPLE) await crowd.connect(person, (client) => client.onForgedInvitee(() => forged++));
   const book = (person: Person) => new ContactList(profiles.contactBook(person.name));
-  const idOf = (person: Person) => profiles.load(person.name).deviceId;
+  const idOf = (person: Person) => crowd.idOf(person);
 
   // Some people get out more than others.
   const sociable = new Map(PEOPLE.map((p) => [p.name, 0.15 + rng.next()]));
@@ -165,32 +114,30 @@ export async function simulate({
     const room = rng.pick(ROOMS);
     const who = `${inviter.name} (${inviter.initials}) → ${invitee.name} (${invitee.initials})`;
 
-    const open = await client(inviter).invite(inviter.initials, roomProximity(room));
     // What the inviter's screen shows, read by the other person.
-    const read = textInvitationCodec.decode(textInvitationCodec.encode(open.invitation))!;
+    const { opened, code } = await crowd.showCode(inviter, room);
     const roll = rng.next();
 
     if (roll < 0.12) {
-      open.close();
+      opened.close();
       ignored++;
       log(`  ${who}, ${room}: nobody accepts the code`);
       continue;
     }
     if (roll < 0.24) {
       const elsewhere = rng.pick(ROOMS.filter((r) => r !== room));
-      const refused = await client(invitee)
-        .accept(read, invitee.initials, roomProximity(elsewhere))
+      const refused = await crowd
+        .client(invitee)
+        .accept(code, invitee.initials, roomProximity(elsewhere))
         .then(() => false, (error) => error instanceof ServerError && error.code === 'invitation_invalid');
       if (!refused) throw new Error(`a code accepted from the wrong room was not refused (${who})`);
-      open.close();
+      opened.close();
       wrongRoom++;
       log(`  ${who}: code shown in the ${room}, tried from the ${elsewhere} — refused`);
       continue;
     }
 
-    const added = new Promise<Contact>((resolve) => nextInvitee.get(inviter.name)!.push(resolve));
-    const asInvitee = await client(invitee).accept(read, invitee.initials, roomProximity(room));
-    const asInviter = await added;
+    const { asInviter, asInvitee } = await crowd.accept(inviter, invitee, code, room);
     made++;
     const labels = `${inviter.name} lists ${asInviter.label}, ${invitee.name} lists ${asInvitee.label}`;
     log(`  ${who}, ${room}: contacts — ${labels}`);
@@ -249,9 +196,8 @@ export async function simulate({
   for (const line of contactLines(lists.get(showcase)!)) log(`  ${line}`);
   log(`\nlists of the others: npm run cli -- contacts <name>, for ${PEOPLE.map((p) => p.name).join(', ')}`);
 
-  await Promise.all([...clients.values()].map((c) => c.close()));
+  await crowd.closeAll();
   return { people: PEOPLE, made, ignored, wrongRoom, aliased, oneSided, forged };
 }
 
-// Run as a command, not when a test imports it.
-if (process.argv[1]?.endsWith('simulate-contact-list.ts')) main().catch((error: unknown) => fail(error instanceof Error ? error.message : String(error)));
+runAsCommand('simulate-contact-list.ts', main);

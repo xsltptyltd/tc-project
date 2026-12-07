@@ -29,6 +29,9 @@ In rough order. Each line is a goal, not a specification.
 - Files in the message: the file carried by the message; one upload for several
   receivers, each with a grant until it has the file, deleted after the last; offline
   receivers get it when they connect; `cli send-file`, files received in `cli chat` (D24)
+- Read receipts, from the reader's device, encrypted; read on print in the terminal,
+  once on screen on the phone; kept until the sender collects them, however long;
+  believed only for ids the sender recorded sending to that reader, each once (D26)
 
 ## 1. Contacts
 
@@ -44,6 +47,8 @@ secure storage (D20).
 - Single-thread screen
 - Composer with receiver picker
 - Screen protection and inactivity lock
+- Read receipts for messages read after a reconnection or offline; a setting to turn them
+  off; a cap on receipts waiting for a device that never comes back (D26)
 
 ## 3. Backend on AWS
 
@@ -51,6 +56,8 @@ secure storage (D20).
   nothing deployed or run on AWS yet)
 - Files on S3: adapter written and tested against a local S3, bucket and permissions
   written (D25); not deployed
+- One API, the websocket: `$connect`, `$disconnect`, and the `$default` wildcard every
+  action falls through to, answered by ws-backend's Lambdas (D7); written, not deployed
 - Deployed websocket API
 - AWS AppSync Events, for cost and performance
 - Phone push notifications

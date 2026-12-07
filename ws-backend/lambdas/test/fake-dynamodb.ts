@@ -52,10 +52,19 @@ function attribute(token: string, names: Names): string {
   return token;
 }
 
-/** Clauses joined by AND; each one a comparison or one of three functions. */
+/**
+ * Clauses joined by AND, and groups of them by OR — AND binding tighter, as in DynamoDB;
+ * no parentheses. Each clause a comparison or one of three functions.
+ */
 function matches(expression: string | undefined, item: Item | undefined, names: Names, values: Values): boolean {
   if (!expression) return true;
-  return expression.split(/\s+AND\s+/).every((clause) => {
+  // Every group is evaluated, so a bad clause is refused wherever it is.
+  const groups = expression.split(/\s+OR\s+/).map((group) => allOf(group, item, names, values));
+  return groups.some(Boolean);
+}
+
+function allOf(group: string, item: Item | undefined, names: Names, values: Values): boolean {
+  return group.split(/\s+AND\s+/).every((clause) => {
     let m: RegExpMatchArray | null;
     // Names are resolved before looking at the item: DynamoDB refuses a bad expression
     // whether or not the item exists.

@@ -113,10 +113,54 @@ sender's name in your list: `< Tennis Ann  hello`. To someone who is not in your
 line is refused before it is even encrypted: `> not sent: they are not one of your
 contacts`.
 
-Typing `> delete` on its own takes back everything you sent in this chat that the other
-person has not received yet (`design/DECISIONS.md` D17). What they have received stays.
-The CLI cannot tell you how many were deleted: the backend does not say, because that
-would tell you whether they had received them (D14).
+**Read.** The chat acknowledges each message as it arrives — the server deletes it (D9)
+— and prints it. That you have seen it is yours to say, as on a phone, where a message
+is seen once it is on screen (`design/DECISIONS.md` D26): type `> seen`, and each sender
+is told, in a small encrypted message of its own, that what was printed was read and the
+files saved were downloaded — everything since the last `> seen`. Nothing is said
+otherwise, not even when the chat closes:
+
+```
+npm run cli -- chat bob --to AZ
+< AZ  see you at 8
+> seen
+> seen: told them 1 message read
+```
+
+With `--with-receipt`, that is said by itself — what is printed is read, what is saved
+downloaded — in one receipt for what was printed together, sent before the chat closes:
+`npm run cli -- chat bob --to AZ --with-receipt`. The sender's chat says which line:
+
+```
+see you at 8
+> sent
+> read: "see you at 8"
+```
+
+If the sender's chat was closed, the receipt waits on the server — however long, unlike a
+message — and their next chat says who read what, and when it was sent. It knows because
+each profile records what it sent, and to whom, in `.tc/<name>.sent.json` — ids,
+receivers and times, never the text — and believes a receipt only for ids recorded as
+sent to whoever sends it, once each:
+
+```
+npm run cli -- chat alice --to BB
+> read by BB: your 2 messages sent on 3 Dec at 09:10
+```
+
+Only a chat shows them: `cli contacts` and the other commands leave them waiting. The
+server keeps a receipt until collected, so it knows that message is to last, but cannot
+read it.
+
+Typing `> delete` on its own takes back every message you sent in this chat that the
+other person has not received yet (`design/DECISIONS.md` D17). What they have received
+stays. The CLI cannot tell you how many were deleted: the backend does not say, because
+that would tell you whether they had received them (D14).
+
+It takes back messages, never read receipts. If you read their message while they were
+away, your receipt waits for them, and `> delete` leaves it there: having read something
+cannot be taken back (D26). The server keeps to this whatever a client asks — by
+`> delete`, or by naming the receipt.
 
 ## Sending a file
 
@@ -142,6 +186,22 @@ npm run cli -- chat bob --to AZ
 ```
 
 In a chat, `> file <path>` sends one to the person you are writing to.
+
+**Who has it.** Once Bob's chat has saved the file and he types `> seen` — or at once,
+with `--with-receipt` — it tells Alice so, in a receipt of its own, beside the one saying
+he read the message (`design/DECISIONS.md` D26). Alice's chat
+says who has it, one person at a time — by name if she sent it from that chat, by when
+she sent it otherwise (`send-file`, another chat):
+
+```
+> read: [file: plan.png]
+> BB has [file: plan.png]
+> CD has your file sent today at 09:27
+```
+
+As for read receipts: only from her contacts, each once; Bob's `> delete` does not take
+it back; and once either removes the other, nothing goes either way, and nothing is
+printed.
 
 - **Offline is fine.** The message waits, as any message does (D15), and the file with it:
   whenever Bob opens his chat, within a day, both arrive. The message is deleted from the
@@ -217,6 +277,44 @@ file that exists.
   runs out. The file itself waits a day.
 - By hand, nothing tells the server Bob has the file, so it stays until it expires, a
   day; `send-file` and `chat` tell it as soon as the file is kept, and it goes (D24).
+
+## Read receipts, the awkward cases: `npm run simulate-receipts`
+
+With the server running:
+
+```
+npm run dev:server          # terminal 1
+npm run simulate-receipts   # terminal 2
+```
+
+Five people — tara, uma, victor, wendy, xavier — meet, open their chats, and write to each
+other; victor's chat runs with `--with-receipt`, the others say what they saw with
+`> seen`. Each chat works as `cli chat` does, and the run prints every line of every chat
+as it comes, scene by scene, the awkward cases on purpose:
+
+```
+— 4. the sender is offline when her message is read
+  [wendy] call me back
+  [tara] < WE  call me back
+  [wendy] (closes the chat)
+  [tara] > seen
+  [tara] > seen: told them 1 message read
+  the receipt waits on the server for wendy, however long
+  [wendy] > read by TA: your message sent today at 13:08
+```
+
+Read while both are online; printed but never said to be seen; `--with-receipt`; the
+sender offline when it is read; the receiver offline when it is sent; the sender closing
+and reopening before it is read; one `> seen` for two senders, and `> seen` again;
+`> delete` after reading, and before it arrives; one file to three with `send-file` while
+the sender's chat is open, each downloading in turn; a file saved but never said to be
+seen; two reading each other at once; a contact removed while receipts wait for it.
+
+Then everyone opens their chat once more, and every message is checked, in a table: shown,
+exactly one read receipt; not shown, none; a file had, exactly one file receipt per
+receiver; once the contact ended, nothing either way. Anything else is a `PROBLEM`, and the
+run fails. The story is fixed — no seed. Like the other simulations, it replaces only its
+own profiles unless given `-- --replace`.
 
 ## Files between five people: `npm run simulate-file-exchange`
 

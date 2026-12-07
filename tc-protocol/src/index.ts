@@ -34,6 +34,11 @@ export const FILE_MAX_BYTES = 5 * 1024 ** 3;
  * well under the 100 items of a DynamoDB transaction, which records them all at once.
  */
 export const FILE_MAX_RECEIVERS = 50;
+/**
+ * The most message ids one read receipt names (D26). A receipt with more is sent as
+ * several; this many, at the longest id, stays well under MAX_CIPHERTEXT_LENGTH.
+ */
+export const READ_MAX_IDS = 100;
 
 const base64url = /^[A-Za-z0-9_-]+$/;
 
@@ -92,44 +97,107 @@ export const FileAttachmentSchema = z.object({
 });
 export type FileAttachment = z.infer<typeof FileAttachmentSchema>;
 
+/** Names a message: chosen by the backend when it accepts it, and shown to both sides. */
+export const MessageIdSchema = z.string().min(1).max(64);
+
 export const CiphertextSchema = z.string().min(1).max(MAX_CIPHERTEXT_LENGTH).regex(base64url);
 
 /** What the backend stores and relays. It can read every field except `ciphertext`. */
 export const EnvelopeSchema = z.object({
-  id: z.string().min(1).max(64),
+  id: MessageIdSchema,
   from: DeviceIdSchema,
   to: DeviceIdSchema,
   ciphertext: CiphertextSchema,
   /** epoch seconds, set by the backend */
   sentAt: z.number().int(),
-  /** epoch seconds, set by the backend; readers must ignore anything past this */
-  expiresAt: z.number().int(),
+  /**
+   * epoch seconds, set by the backend; readers must ignore anything past this. Absent
+   * only on a message sent `lasting` — a read receipt — which waits until its receiver
+   * acknowledges it, however long that takes (D26).
+   */
+  expiresAt: z.number().int().optional(),
 });
 export type Envelope = z.infer<typeof EnvelopeSchema>;
 
 /**
- * What is inside `ciphertext` once decrypted. Never seen by the backend. A message may
+ * A message a person wrote: what is inside `ciphertext` once decrypted. A message may
  * carry a file (D24); a client that does not know `file` ignores it and shows the text.
+ * `type` is left out: a message written before read receipts is still one.
  */
-export const PayloadSchema = z.object({
+export const MessagePayloadSchema = z.object({
   v: z.literal(1),
+  type: z.literal('message').optional(),
   text: z.string(),
   file: FileAttachmentSchema.optional(),
 });
+export type MessagePayload = z.infer<typeof MessagePayloadSchema>;
+
+/**
+ * A read receipt (D26): "I have seen these messages you sent me" — their ids, as the
+ * backend gave them. Sent by the reader's device to the messages' sender, encrypted like
+ * any message, in a `send` marked `lasting`, so that it waits for the sender however long
+ * they are away. The backend cannot read it, nor which messages it names. The sender
+ * believes it only for ids it recorded sending to that very reader (D26). Never answered
+ * with a receipt of its own.
+ */
+export const ReadPayloadSchema = z.object({
+  v: z.literal(1),
+  type: z.literal('read'),
+  ids: z
+    .array(MessageIdSchema)
+    .min(1)
+    .max(READ_MAX_IDS)
+    .refine((ids) => new Set(ids).size === ids.length, 'each id once'),
+});
+export type ReadPayload = z.infer<typeof ReadPayloadSchema>;
+
+/**
+ * A file receipt (D26): "I have downloaded the files these messages you sent me carried"
+ * — the ids of the messages, each its own to this receiver, never the file's id or
+ * anything made with its key: a file's key is shared by everyone it was sent to, so only
+ * the receiver's own message can say who has it. Sent like a read receipt — encrypted by
+ * the receiver for the sender alone, `lasting` — and believed, like one, only for a
+ * message recorded as sent to that very receiver, carrying a file, once.
+ */
+export const DownloadedPayloadSchema = z.object({
+  v: z.literal(1),
+  type: z.literal('downloaded'),
+  ids: z
+    .array(MessageIdSchema)
+    .min(1)
+    .max(READ_MAX_IDS)
+    .refine((ids) => new Set(ids).size === ids.length, 'each id once'),
+});
+export type DownloadedPayload = z.infer<typeof DownloadedPayloadSchema>;
+
+/**
+ * What is inside `ciphertext` once decrypted: a message, a read receipt, or a file
+ * receipt. Never seen by the backend. A client written before receipts cannot read a
+ * receipt: it neither shows nor acknowledges it, and it waits on the backend (D26).
+ */
+export const PayloadSchema = z.union([ReadPayloadSchema, DownloadedPayloadSchema, MessagePayloadSchema]);
 export type Payload = z.infer<typeof PayloadSchema>;
 
 /** Client → server frames. `action` is also the API Gateway route selection key. */
 export const ClientActionSchema = z.discriminatedUnion('action', [
   /**
    * "Deliver this to `to`." Only to a contact: anyone else is refused with
-   * `not_a_contact`, and nothing is stored (D19).
+   * `not_a_contact`, and nothing is stored (D19). A message waits at most
+   * MESSAGE_TTL_SECONDS (D8) — except with `lasting`, which keeps it until `to`
+   * acknowledges it, however long: what read receipts are sent with (D26). The answer is
+   * the same either way.
    */
-  z.object({ action: z.literal('send'), to: DeviceIdSchema, ciphertext: CiphertextSchema }),
+  z.object({
+    action: z.literal('send'),
+    to: DeviceIdSchema,
+    ciphertext: CiphertextSchema,
+    lasting: z.literal(true).optional(),
+  }),
   /**
    * "I have this message; delete it." Only the receiver can delete a message. There is no
    * answer, whether or not the message existed, and the sender is never told (D9, D14).
    */
-  z.object({ action: z.literal('ack'), messageId: z.string().min(1).max(64) }),
+  z.object({ action: z.literal('ack'), messageId: MessageIdSchema }),
   /**
    * "Send me what is waiting for me." Sent by a device right after connecting: the
    * backend answers with one `message` event per unexpired message addressed to it,
@@ -140,14 +208,15 @@ export const ClientActionSchema = z.discriminatedUnion('action', [
   /**
    * "Take back what I sent to `to` that has not been delivered yet": the one message
    * `messageId`, or, without it, all of them. Only the sender's own messages, and only
-   * until the backend starts handing one to its receiver. There is no answer, whatever
-   * was or was not deleted: anything else would tell the sender whether the receiver got
-   * it (D14, D17).
+   * until the backend starts handing one to its receiver. Never a read receipt — a
+   * message sent `lasting` — by id or with the rest: having read cannot be taken back
+   * (D26). There is no answer, whatever was or was not deleted: anything else would tell
+   * the sender whether the receiver got it (D14, D17).
    */
   z.object({
     action: z.literal('unsend'),
     to: DeviceIdSchema,
-    messageId: z.string().min(1).max(64).optional(),
+    messageId: MessageIdSchema.optional(),
   }),
   /**
    * "I am showing an invitation; hold it for a short while." The inviter is taken from the
@@ -237,7 +306,9 @@ export type ErrorCode =
  * Server → client frames.
  *
  * A sender is told only that the backend accepted a message. Nothing here may reveal
- * whether the receiver is connected, has received the message, or has read it.
+ * whether the receiver is connected, has received the message, or has read it. That a
+ * message was read is said by the reader's own device, to the sender's, inside an
+ * encrypted message the backend keeps until collected but cannot read (D26).
  */
 export type ServerEvent =
   | { type: 'message'; envelope: Envelope }

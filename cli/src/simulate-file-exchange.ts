@@ -18,26 +18,15 @@
 // The random choices come from a seed, printed at the start: `-- --seed <n>` makes the
 // same run again. The server needs to be running (npm run dev:server).
 import { randomBytes } from 'node:crypto';
-import { join } from 'node:path';
-import { decryptFile, encryptedFileSize, encryptFile, FileRejected, generateIdentity, init, newFileKey } from 'tc-crypto';
-import {
-  NotAContact,
-  ServerError,
-  TcClient,
-  textInvitationCodec,
-  type Contact,
-  type IncomingMessage,
-} from 'tc-client';
-import type { FileAttachment, Initials } from 'tc-protocol';
+import { decryptFile, encryptedFileSize, encryptFile, FileRejected, newFileKey } from 'tc-crypto';
+import { NotAContact, ServerError, type IncomingMessage } from 'tc-client';
+import type { FileAttachment } from 'tc-protocol';
 import { uploadEncrypted } from './file-transfer';
-import { Profiles } from './profile';
+import type { Profiles } from './profile';
 import { random } from './random';
-import { roomProximity } from './room';
+import { Crowd, fail, Inbox, makeProfiles, prepare, runAsCommand, simulationOptions, type Person } from './simulation';
 
-export interface Person {
-  name: string;
-  initials: Initials;
-}
+export type { Person } from './simulation';
 
 const PEOPLE: Person[] = [
   { name: 'nora', initials: 'NB' }, // Nora Bell
@@ -77,25 +66,6 @@ export interface FileExchangeResult {
 /** Something that must be refused was not, or a file did not arrive: the run stops there. */
 export class NotRefused extends Error {}
 
-/** Messages as they reach one person, handed out one at a time, in order. */
-class Inbox {
-  private messages: IncomingMessage[] = [];
-  private waiting: Array<(message: IncomingMessage) => void> = [];
-
-  listen(client: TcClient): void {
-    client.onMessage((message) => {
-      const waiter = this.waiting.shift();
-      if (waiter) waiter(message);
-      else this.messages.push(message);
-    });
-  }
-
-  next(): Promise<IncomingMessage> {
-    const message = this.messages.shift();
-    return message ? Promise.resolve(message) : new Promise((resolve) => this.waiting.push(resolve));
-  }
-}
-
 /** Fisher–Yates, with the run's own random numbers. */
 function shuffled<T>(items: T[], next: () => number): T[] {
   const out = [...items];
@@ -106,44 +76,9 @@ function shuffled<T>(items: T[], next: () => number): T[] {
   return out;
 }
 
-function fail(message: string): never {
-  console.error(message);
-  process.exit(1);
-}
-
-function options() {
-  const args = process.argv.slice(2);
-  const seedAt = args.indexOf('--seed');
-  const seed = seedAt === -1 ? Math.floor(Math.random() * 1_000_000) : Number(args[seedAt + 1]);
-  if (!Number.isInteger(seed) || seed < 0) fail('--seed takes a whole number');
-  const known = new Set(['--seed', '--replace', String(args[seedAt + 1])]);
-  const unknown = args.filter((a) => !known.has(a));
-  if (unknown.length) {
-    fail(`usage: npm run simulate-file-exchange [-- --seed <n>] [-- --replace]\nunknown: ${unknown.join(' ')}`);
-  }
-  return { seed, replace: args.includes('--replace') };
-}
-
 async function main(): Promise<void> {
-  const { seed, replace } = options();
-  const url = process.env.TC_URL ?? 'ws://127.0.0.1:8787';
-  const profiles = new Profiles(join(process.cwd(), '.tc'));
-
-  // Never overwrite a profile made by hand without being told to.
-  const own = PEOPLE.filter((p) => profiles.exists(p.name) && !profiles.load(p.name).simulated).map((p) => p.name);
-  if (own.length && !replace) {
-    fail(
-      `these profiles exist and were not made by a simulation: ${own.join(', ')}\n` +
-        `run it with -- --replace to replace them (npm run simulate-file-exchange -- --replace)`,
-    );
-  }
-
-  await init();
-  // Is the server there? Checked before any profile is touched.
-  const probe = new TcClient(generateIdentity(), url);
-  await probe.connect().catch(() => fail(`cannot reach the server at ${url} — start it first: npm run dev:server`));
-  await probe.close();
-
+  const { seed, replace } = simulationOptions('simulate-file-exchange');
+  const { url, profiles } = await prepare('simulate-file-exchange', PEOPLE, { replace });
   console.log(`seed ${seed} — the same run again: npm run simulate-file-exchange -- --seed ${seed}`);
   try {
     await simulateFileExchange({ url, profiles, seed, log: console.log });
@@ -171,35 +106,19 @@ export async function simulateFileExchange({
   log?: (line: string) => void;
 }): Promise<FileExchangeResult> {
   const rng = random(seed);
-  for (const person of PEOPLE) {
-    profiles.remove(person.name);
-    profiles.create(person.name, generateIdentity(), { initials: person.initials, simulated: true });
-  }
+  makeProfiles(profiles, PEOPLE);
 
   // Everyone online, each with their own contact book — their profile file.
-  const clients = new Map<string, TcClient>();
+  const crowd = new Crowd(profiles, url, PEOPLE);
   const inboxes = new Map(PEOPLE.map((p) => [p.name, new Inbox()]));
-  const nextInvitee = new Map<string, Array<(contact: Contact) => void>>();
-  const online = async (person: Person) => {
-    const client = new TcClient(profiles.load(person.name), url, profiles.contactBook(person.name));
-    const waiting: Array<(contact: Contact) => void> = [];
-    client.onInvitee((contact) => waiting.shift()?.(contact));
-    inboxes.get(person.name)!.listen(client);
-    clients.set(person.name, client);
-    nextInvitee.set(person.name, waiting);
-    // Connecting fetches whatever waited (D15).
-    await client.connect();
-  };
+  // Connecting fetches whatever waited (D15).
+  const online = (person: Person) => crowd.connect(person, (client) => inboxes.get(person.name)!.listen(client));
   for (const person of PEOPLE) await online(person);
-  const client = (person: Person) => clients.get(person.name)!;
-  const idOf = (person: Person) => profiles.load(person.name).deviceId;
-  const byName = (name: string) => PEOPLE.find((p) => p.name === name)!;
-  const knows = async (owner: Person, other: Person) => !!(await profiles.contactBook(owner.name).get(idOf(other)));
-  /** What `owner` calls `other` in its own list. */
-  const nameIn = async (owner: Person, other: Person) => {
-    const contact = await profiles.contactBook(owner.name).get(idOf(other));
-    return contact ? (contact.alias ?? contact.label) : '(not a contact)';
-  };
+  const client = (person: Person) => crowd.client(person);
+  const idOf = (person: Person) => crowd.idOf(person);
+  const byName = (name: string) => crowd.byName(name);
+  const knows = (owner: Person, other: Person) => crowd.knows(owner, other);
+  const nameIn = (owner: Person, other: Person) => crowd.nameIn(owner, other);
 
   /** Encrypts `plain` once, uploads it once for everyone in `to`; resolves what to send them. */
   const share = async (sender: Person, to: Person[], plain: Uint8Array, name: string) => {
@@ -259,11 +178,7 @@ export async function simulateFileExchange({
     for (const [i, inviter] of PEOPLE.entries()) {
       for (const invitee of PEOPLE.slice(i + 1)) {
         if (NEVER_MET.includes(inviter.name) && NEVER_MET.includes(invitee.name)) continue;
-        const opened = await client(inviter).invite(inviter.initials, roomProximity(ROOM));
-        const read = textInvitationCodec.decode(textInvitationCodec.encode(opened.invitation))!;
-        const added = new Promise<Contact>((resolve) => nextInvitee.get(inviter.name)!.push(resolve));
-        await client(invitee).accept(read, invitee.initials, roomProximity(ROOM));
-        await added;
+        await crowd.meet(inviter, invitee, ROOM);
         contacts++;
       }
     }
@@ -466,11 +381,8 @@ export async function simulateFileExchange({
 
     return { people: PEOPLE, contacts, files: FILES + 1, deliveries, intact, waited, refused };
   } finally {
-    await Promise.all([...clients.values()].map((c) => c.close()));
+    await crowd.closeAll();
   }
 }
 
-// Run as a command, not when a test imports it.
-if (process.argv[1]?.endsWith('simulate-file-exchange.ts')) {
-  main().catch((error: unknown) => fail(error instanceof Error ? error.message : String(error)));
-}
+runAsCommand('simulate-file-exchange.ts', main);
