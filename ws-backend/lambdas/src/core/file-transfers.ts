@@ -5,7 +5,7 @@
 // A file is uploaded once, however many receive it, and each receiver has a grant of its
 // own. A receiver that has the file says so (`file_ack`) and its grant goes: no more links
 // for it, while the others keep theirs. When the last grant goes, so do the bytes.
-import type { DeviceId } from 'tc-protocol';
+import { FILE_DOWNLOAD_LINK_TTL_SECONDS, FILE_DOWNLOAD_LINKS_MAX, type DeviceId } from 'tc-protocol';
 import { newFileId } from './files';
 import type { Deps } from './ports';
 
@@ -54,14 +54,22 @@ export async function downloadLink(deps: Deps, connectionId: string, to: DeviceI
   // This device's own grant, taken from the connection: nobody else's. And only while the
   // two are still contacts: removing a contact ends its files too.
   const grant = await deps.store.getFile(to, fileId, now);
-  if (!grant || !(await deps.contacts.isContact(to, grant.from))) {
-    // Unknown, expired, someone else's, already received, or from a former contact: the
-    // same answer for all.
+  if (
+    !grant ||
+    !(await deps.contacts.isContact(to, grant.from)) ||
+    // A few links for each receiver, no more: a link cannot be made single-use, and every
+    // download is paid for, so links are not given without end (D27). Counted last, so
+    // that only a link really given is counted.
+    !(await deps.store.countDownloadLink(to, fileId, FILE_DOWNLOAD_LINKS_MAX))
+  ) {
+    // Unknown, expired, someone else's, already received, from a former contact, or
+    // asked for too many times: the same answer for all.
     await deps.transport.post(connectionId, { type: 'error', code: 'file_invalid' });
     return;
   }
-  // Short, and never past the file's own end.
-  const expiresIn = Math.min(deps.fileLinkTtlSeconds, grant.expiresAt - now);
+  // Shorter than an upload link, and never past the file's own end: it is used at once,
+  // and can be used again until it expires (D27).
+  const expiresIn = Math.min(deps.fileLinkTtlSeconds, FILE_DOWNLOAD_LINK_TTL_SECONDS, grant.expiresAt - now);
   const link = await deps.files.createDownloadLink(fileId, { expiresInSeconds: expiresIn });
   await deps.transport.post(connectionId, {
     type: 'download_link',

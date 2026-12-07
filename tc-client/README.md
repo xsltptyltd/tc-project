@@ -89,3 +89,13 @@ key-value storage: the phone's secure storage in the app (`mobile-app/src/contac
 gives it the platform's), a `Map` in tests. Values are kept small, a long list in pieces,
 and a write cut short leaves the old list whole. It is here, not in the app, because none
 of it depends on the platform — so it is tested without a phone, or the app's install.
+
+**Files** (D22–D24). `uploadLink`, `downloadLink` and `acknowledgeFile` are the three
+frames. `sendFileBytes(client, to, { bytes, name, type })` and `receiveFileBytes(client,
+attachment)` (`src/file-transfer.ts`) do the whole of it, in order, for an app that holds
+the file in memory — the phone, a browser: encrypt, ask for a link, upload, send the key
+in a message — resolving the id of the message that carried it to each receiver, which
+their receipts will name (D26); and ask for a link, download, verify, decrypt, acknowledge. 25 MB at most
+(`FILE_IN_MEMORY_MAX_BYTES`). They take the platform's `fetch` if the global one cannot
+carry bytes. `safeFileName` turns the sender's name for a file into a plain file name.
+The CLI streams files of any size instead (`cli/src/file-transfer.ts`).

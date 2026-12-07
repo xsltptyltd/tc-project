@@ -16,6 +16,7 @@ mobile-app/android/
 .tc/
 .tc-files/
 .tc-s3proxy/
+mobile-app/e2e/failures/
 
 # snapshots made by copy.sh
 deepcopy-*/

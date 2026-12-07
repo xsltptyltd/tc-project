@@ -87,6 +87,13 @@ export interface Store {
    */
   getFile(to: DeviceId, fileId: string, now: number): Promise<FileGrant | undefined>;
   /**
+   * Counts one more download link given to `to` for file `fileId`. Resolves true if `to`
+   * has a grant for it and had been given fewer than `max`; false otherwise, and then
+   * nothing is counted. Two asked for at the same moment are never both counted as one:
+   * one of them may be refused instead (D27).
+   */
+  countDownloadLink(to: DeviceId, fileId: string, max: number): Promise<boolean>;
+  /**
    * Ends `to`'s grant for file `fileId`, if it has one. Resolves true if that was the last
    * grant — nobody is left waiting for the file, which is forgotten, and its bytes can be
    * deleted; false otherwise, including when `to` had no grant.

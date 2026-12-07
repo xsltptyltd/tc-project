@@ -29,6 +29,9 @@ In rough order. Each line is a goal, not a specification.
 - Files in the message: the file carried by the message; one upload for several
   receivers, each with a grant until it has the file, deleted after the last; offline
   receivers get it when they connect; `cli send-file`, files received in `cli chat` (D24)
+- Download links few and short: 3 for a receiver and a file, 30 seconds each (D27)
+- Files in the app: choose and send one, receive, show pictures, open; and the app run
+  as a web page for development without a phone (`npm run app -- --web`)
 - Read receipts, from the reader's device, encrypted; read on print in the terminal,
   once on screen on the phone; kept until the sender collects them, however long;
   believed only for ids the sender recorded sending to that reader, each once (D26)
@@ -41,11 +44,11 @@ In rough order. Each line is a goal, not a specification.
 ## 2. App
 
 Done: contacts list, add someone with a text code (a room field stands in for
-Bluetooth), one conversation per contact, alias, take back, remove; the contact book in
+Bluetooth), one thread for everything said, with who each message is from or to, and a
+receiver chosen by the person in a drawer; alias, take back, remove; the contact book in
 secure storage (D20).
 
-- Single-thread screen
-- Composer with receiver picker
+- Messages leaving the thread: sent ones after a time, received ones once dismissed
 - Screen protection and inactivity lock
 - Read receipts for messages read after a reconnection or offline; a setting to turn them
   off; a cap on receipts waiting for a device that never comes back (D26)
@@ -70,8 +73,8 @@ secure storage (D20).
 
 ## 5. Later
 
-- Media: the phone app showing and saving files; taking back a file not yet received;
-  resumable uploads of large files, by multipart (D22–D25)
+- Media: taking back a file not yet received; files larger than memory on the phone;
+  a quota per device (D27); resumable uploads of large files, by multipart (D22–D25)
 - Group chat
 - iOS
 - Recovery with the secret key

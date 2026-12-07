@@ -48,6 +48,13 @@ export interface LocalServerOptions<S> {
    */
   filesRoot?: string;
   /**
+   * Where the links to those files point, as the devices reach this server (TC_FILES_URL):
+   * `http://192.168.1.20:8787` for a phone on the same network. Default: this machine,
+   * `http://127.0.0.1:<port>` — right for the CLI, a browser, and an emulator whose port
+   * is forwarded, wrong for anything else.
+   */
+  filesUrl?: string;
+  /**
    * Where files go, instead of a directory: an S3FileStorage, on a local S3. Its links
    * point there; this server answers none of them.
    */
@@ -64,6 +71,7 @@ export async function startLocalServer<S extends Store & ContactStore = MemorySt
     fileLinkTtlSeconds = FILE_LINK_TTL_SECONDS,
     sweepIntervalMs = 1000,
     filesRoot,
+    filesUrl,
     files: givenFiles,
   }: LocalServerOptions<S> = {},
 ): Promise<LocalServer<S>> {
@@ -131,7 +139,7 @@ export async function startLocalServer<S extends Store & ContactStore = MemorySt
   // Given storage is swept by its own rules — on S3, a lifecycle rule.
   if (givenFiles) deps.files = givenFiles;
   else if (filesRoot !== undefined) {
-    files = new LocalFileStorage({ root: filesRoot, baseUrl: `http://${reachableHost}:${actualPort}`, now });
+    files = new LocalFileStorage({ root: filesRoot, baseUrl: filesUrl ?? `http://${reachableHost}:${actualPort}`, now });
     deps.files = files;
     // The store forgets expired files on its own; their bytes go here, by age — a file's
     // age, which is a message's: a receiver may be offline that long (D24).

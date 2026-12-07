@@ -30,7 +30,8 @@ deployed. See `design/ROADMAP.md`.
 - **Adding a contact.** See `design/DECISIONS.md` D1 and D5; what is built so far, D18.
   Only contacts can write to each other (D19).
 - **One thread.** There are no per-contact conversations. Each message shows who sent it;
-  tap a bubble to reply to that person. Sent messages show for one minute; received messages
+  tap a bubble to reply to that person, or choose who to write to in a drawer; the app never
+  chooses for you. Not built yet: sent messages show for one minute; received messages
   disappear once dismissed (by replying or ticking). The server's copy is gone before that:
   it is deleted as soon as the phone has the message (`design/DECISIONS.md` D9).
 - **Read.** Once you have seen a message, your phone tells the sender's phone, which marks
@@ -51,7 +52,7 @@ deployed. See `design/ROADMAP.md`.
 | `tc-client/` | one device's connection to the backend (connect, send, receive), shared by the CLI and the app |
 | `cli/` | command-line client for local development |
 | `infra/` | Terraform, one stack per directory: `dynamodb/`, `s3/` (media). The API Gateway is the websocket's, in `ws-backend/` (SAM) |
-| `mobile-app/` | the React Native (Expo) app — Android first, iOS later (`DECISIONS.md` D12). Basic screens: contacts, add someone with a code, chat, settings |
+| `mobile-app/` | the React Native (Expo) app — Android first, iOS later (`DECISIONS.md` D12). Basic screens: contacts, add someone with a code, chat with files, settings. Also runs as a web page, for development |
 | `design/` | `ROADMAP.md` (where this is going), `DECISIONS.md` (what was decided and why), `README-environments.md` |
 
 Each folder has a `README.md`.

@@ -273,8 +273,9 @@ file that exists.
 
 - `encrypt-file` and `decrypt-file` need no profile and no server: only the file, and
   the key and check.
-- Links last 2 minutes (`FILE_LINK_TTL_SECONDS`, the server's): ask for a new one if it
-  runs out. The file itself waits a day.
+- An upload link lasts 2 minutes (`FILE_LINK_TTL_SECONDS`, the server's); a download
+  link 30 seconds: start the download at once. Ask for a new one if it runs out — a
+  receiver is given 3 for one file, no more (D27). The file itself waits a day.
 - By hand, nothing tells the server Bob has the file, so it stays until it expires, a
   day; `send-file` and `chat` tell it as soon as the file is kept, and it goes (D24).
 

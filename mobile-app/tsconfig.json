@@ -6,6 +6,7 @@
   },
   "exclude": [
     "node_modules",
-    "test"
+    "test",
+    "e2e"
   ]
 }

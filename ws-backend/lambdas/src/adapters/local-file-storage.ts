@@ -108,12 +108,26 @@ export class LocalFileStorage implements FileStorage {
    * length (411, as S3), and it must be the link's size: 413 if larger, 400 if smaller.
    * Register it for `checkContinue` too, so that an upload refused on its headers is
    * refused before the client sends the body.
+   *
+   * A page in a browser may use the links too (the app run as a web page): every answer
+   * allows any origin, and a preflight (OPTIONS) is answered. That gives away nothing — a
+   * link is all it takes to use it, wherever it is used from, and no cookie is involved.
    */
   async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
+      res.setHeader('Access-Control-Allow-Origin', '*');
       const url = new URL(req.url ?? '/', 'http://localhost');
       const fileId = url.pathname.slice(FILES_PATH.length);
       if (!url.pathname.startsWith(FILES_PATH) || !isFileId(fileId)) return reply(res, 404, 'no such file');
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204, {
+          'Access-Control-Allow-Methods': 'GET, PUT',
+          'Access-Control-Allow-Headers': 'Content-Type',
+          'Access-Control-Max-Age': '600',
+        });
+        res.end();
+        return;
+      }
       if (req.method !== 'GET' && req.method !== 'PUT') {
         res.setHeader('Allow', 'GET, PUT');
         return reply(res, 405, 'a file link is for GET or PUT');

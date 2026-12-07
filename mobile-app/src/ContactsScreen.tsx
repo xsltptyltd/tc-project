@@ -1,4 +1,4 @@
-// The first screen: who this person can write to. Only people met in person are here
+// Who this person can write to. Only people met in person are here
 // (design/DECISIONS.md D20), shown by alias or label (D13).
 import { FlatList, Pressable, Text, View } from 'react-native';
 import { byName, nameOf, type Contact } from 'tc-client';
@@ -7,8 +7,6 @@ import { styles } from './styles';
 
 export function ContactsScreen(props: {
   contacts: Contact[];
-  /** Messages received and not looked at yet, by device id. */
-  unread: Record<string, number>;
   online: boolean;
   onOpen(contact: Contact): void;
   onAdd(): void;
@@ -35,11 +33,6 @@ export function ContactsScreen(props: {
               <Text style={styles.contactName}>{nameOf(item)}</Text>
               {item.alias !== undefined && <Text style={styles.contactLabel}>{item.label}</Text>}
             </View>
-            {(props.unread[item.deviceId] ?? 0) > 0 && (
-              <View style={styles.badge}>
-                <Text style={styles.badgeText}>{props.unread[item.deviceId]}</Text>
-              </View>
-            )}
           </Pressable>
         )}
       />

@@ -41,7 +41,7 @@ seconds of its own clock.
 | `contact_removed` | to both sides' devices: "X is no longer your contact" — drop it, quietly |
 | `contacts` | the answer to `contacts`: your contacts' device ids |
 | `upload_link` | "PUT the encrypted file, at most N bytes, to this link" — with the file id to pass on |
-| `download_link` | "GET file F, sent by X, at this link" — for 2 minutes |
+| `download_link` | "GET file F, sent by X, at this link" — for 30 seconds; 3 links for one file at most |
 | `file_acked` | "you will get no link for file F again" — the same whatever there was |
 | `error` | "that frame was refused", with a short reason |
 
@@ -75,7 +75,9 @@ accepted from the wrong place — the answer is the same: `invitation_invalid`.
 file goes over plain HTTP (`design/DECISIONS.md` D22). A file is named by a random id the
 backend chooses, is 1 byte to 5 GiB, and goes to one receiver or up to 50 with one
 upload. It lasts as long as a message may wait, 24 hours — less once every receiver has
-said it has it (`file_ack`, D24); its links last 2 minutes (`FILE_LINK_TTL_SECONDS`).
+said it has it (`file_ack`, D24); an upload link lasts 2 minutes (`FILE_LINK_TTL_SECONDS`), a download link 30 seconds
+(`FILE_DOWNLOAD_LINK_TTL_SECONDS`), and a receiver is given 3 of them for one file
+(`FILE_DOWNLOAD_LINKS_MAX`, D27).
 Only a receiver that does not have it yet can have a download link, while the sender is
 still its contact; otherwise `file_invalid`, whatever the reason. A backend with nowhere
 to keep files answers `files_unavailable`.

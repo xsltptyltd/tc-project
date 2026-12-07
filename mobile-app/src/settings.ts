@@ -1,5 +1,5 @@
-import * as SecureStore from 'expo-secure-store';
 import { Platform } from 'react-native';
+import { deviceStorage } from './platform/storage';
 
 const SETTINGS_KEY = 'tc.settings';
 
@@ -25,7 +25,7 @@ const DEFAULTS: Settings = {
 };
 
 export async function loadSettings(): Promise<Settings> {
-  const stored = await SecureStore.getItemAsync(SETTINGS_KEY);
+  const stored = await deviceStorage.get(SETTINGS_KEY);
   if (!stored) return DEFAULTS;
   const { serverUrl, initials, room } = JSON.parse(stored) as Partial<Settings>;
   return {
@@ -36,5 +36,5 @@ export async function loadSettings(): Promise<Settings> {
 }
 
 export async function saveSettings(settings: Settings): Promise<void> {
-  await SecureStore.setItemAsync(SETTINGS_KEY, JSON.stringify(settings));
+  await deviceStorage.set(SETTINGS_KEY, JSON.stringify(settings));
 }

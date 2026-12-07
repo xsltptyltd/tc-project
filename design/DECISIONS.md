@@ -623,6 +623,7 @@ then, and nobody can change what it allows. A download link gives only ciphertex
 - **A file lasts as long as a message may wait** — 24 hours (`MESSAGE_TTL_SECONDS`, D8)
   from its upload link — so a receiver who is offline still gets it; sooner, once every
   receiver has it (D24).
+- **A download link lasts 30 seconds, and a receiver is given 3 for one file** (D27).
 - **A link lasts 2 minutes** (`FILE_LINK_TTL_SECONDS`), never past its file: a link is
   a bearer secret that cannot be taken back once handed out. A setting of the backend,
   from 1 second to 5 minutes (`FILE_LINK_TTL_SECONDS=300 npm run dev:server`).
@@ -800,8 +801,30 @@ receives in `.tc/received/<name>/`, then acknowledges them. `npm run
 simulate-file-exchange` keeps one person offline while files are sent to her, and
 follows one shared file from upload to deletion.
 
-**Not built:** the phone app showing and saving files (it shows the text of a message
-with a file, and nothing of the file); taking back a file not yet received (D17).
+**On the phone** (`mobile-app`): a "File" button in a chat lets the person choose a
+file; it is encrypted on the phone, uploaded, and its key sent in a message. A file
+received is downloaded, verified, decrypted and kept, then acknowledged; pictures are
+shown in the chat, anything else by name and size, and "Open" hands it to the phone.
+
+- **The steps are shared, not the app's:** `sendFileBytes` and `receiveFileBytes` in
+  `tc-client` do them in order, on bytes in memory, with nothing of a platform in them —
+  tested on Node against the local server. The app only chooses, keeps and opens files.
+- **In memory, so 25 MB at most** (`FILE_IN_MEMORY_MAX_BYTES`): the file is held whole,
+  twice. A larger one is refused before a link is asked for — a receiver has only a few
+  (D27). Streaming on the phone, as the CLI does, is not built.
+- **Small files come by themselves, larger ones when asked.** Up to 5 MB a file is
+  fetched as its message arrives; above, the person presses "Get it". Nothing large is
+  downloaded unasked.
+- **Kept until the app closes, like messages** (D9): in the app's cache, emptied at
+  every start. To keep one, the person opens it and saves it elsewhere.
+- **The name is the sender's, made safe** (`safeFileName`): never a path. The type is
+  the sender's word too; only a few picture types are ever shown as pictures.
+- **A failed download can be tried again** while the app is open — the key is in memory
+  — within the links a receiver is given (D27). Closed, the app has no key left: the
+  message was deleted when it arrived (D9). The cost named above still stands.
+
+**Not built:** taking back a file not yet received (D17); files larger than memory on
+the phone.
 
 
 ## D25 — Files on S3: one presigned PUT of an exact size, no multipart
@@ -959,7 +982,8 @@ counts once, then is gone. Anything else in a receipt is ignored.
 (D24) is read like any other; its file, once downloaded and kept, is said to be had in a
 second receipt, `{ v: 1, type: 'downloaded', ids }` (`DownloadedPayloadSchema`) — sent
 the same way, encrypted by the receiver for the sender alone, `lasting`, and, in the
-terminal, at `> seen` — or, with `--with-receipt`, as soon as the file is saved. So the sender sees who has
+terminal, at `> seen` — or, with `--with-receipt`, as soon as the file is saved; on the
+phone, as soon as it is verified and kept. So the sender sees who has
 a file, one receiver at a time: "BB has [file: plan.png]", then "CD has…", as each
 downloads it. For now only the happy path is handled — a download that fails says nothing.
 
@@ -1016,11 +1040,11 @@ from the backend; `read` says the person has seen it. When that is depends on th
   `> read: "see you at 8"`, or, for messages sent from an earlier chat, who read them and
   when they were sent — the text is not kept anywhere: `> read by BB: your 2 messages
   sent today at 09:10`.
-- **Phone:** acknowledged as it arrives, as before; read only once it is on screen — its
-  chat open, the app in front, most of its bubble in view for half a second (FlatList's
+- **Phone:** acknowledged as it arrives, as before; read only once it is on screen — the
+  thread open, the app in front, most of its bubble in view for half a second (FlatList's
   viewability). A message scrolled out of view, or behind the lock screen, is received
   but not read. The sender's bubble then says "read" instead of "sent"; for one sent
-  before the app was last opened, a line in that chat says the same as the terminal.
+  before the app was last opened, a line in the thread says who, and the same as the terminal.
 - **The reader's side** checks too: it reports only messages it received from that
   contact, each once.
 
@@ -1048,4 +1072,37 @@ Built in `tc-protocol` (the payloads, `lasting`), the backend (no expiry for wha
 both stores), `tc-client` (`SentBook`, `markRead`/`onRead`, `markDownloaded`/
 `onDownloaded`, one `send` at a time), the CLI (its record beside the profile, `cli chat`
 and its receipts, `cli/src/chat-receipts.ts`), and the phone (its record in secure
-storage, the chat screen; it neither sends nor downloads files, so no file receipts).
+storage, the thread; a file receipt is sent once a file is verified and kept, and "they
+have the file" shown under one sent).
+
+## D27 — Download links are few and short: what a download can cost is bounded
+
+Every byte downloaded from S3 is paid for. A download link cannot be made single-use or
+counted by S3: once handed out, it works any number of times, for anyone holding it, until
+it expires. So what the backend can limit is the links it hands out.
+
+**The hole this closes.** Before, a receiver could ask for a download link as often as it
+liked, each good for 2 minutes. Two devices that are contacts — both can be one person's —
+could upload a file and download it in a loop, at the deployment's expense, without limit.
+
+- **3 download links for one receiver and one file** (`FILE_DOWNLOAD_LINKS_MAX`): one, and
+  two more for a download that failed. The count is kept on the receiver's grant (D24) —
+  `Store.countDownloadLink` — and never goes back. A fourth is refused with
+  `file_invalid`, like every other refusal, without saying why. Only a link really given
+  is counted: asking for someone else's file, or one from a former contact, uses up
+  nothing.
+- **A download link lasts 30 seconds** (`FILE_DOWNLOAD_LINK_TTL_SECONDS`), less if the
+  backend's setting for links is shorter, never past the file. Enough, because a storage
+  checks a link when the download starts, not while it runs: a large file started within
+  30 seconds finishes. An upload link keeps its 2 minutes.
+- **Counted without a race.** On DynamoDB the count is written only from the value just
+  read (`links = :given`): of two links asked for at the same moment, one may be refused,
+  but two are never given for one counted. The same tests run on both stores.
+
+**What is left, and known.** Within its 30 seconds a link can still be used again, as fast
+as the holder's connection allows: for one receiver and one file, three such windows. And
+nothing yet limits how many files a device may send, or their size below 5 GiB (D22): a
+quota per device, and an alarm on the deployment's bill with a switch that stops file
+links, are not built. Closing it completely needs something in front of S3 that counts
+requests — CloudFront with signed URLs and a rate rule — or downloads through a server of
+ours, which D22 avoids.

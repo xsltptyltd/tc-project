@@ -18,6 +18,8 @@ export class MemoryStore implements Store, ContactStore {
   readonly files = new Map<string, FileRecord>();
   /** By file id: the receivers that still have a grant — who have not said they have it (D24). */
   readonly waiting = new Map<string, Set<DeviceId>>();
+  /** By file id: how many download links each receiver was given (D27). */
+  readonly linksGiven = new Map<string, Map<DeviceId, number>>();
 
   /** @param now epoch seconds; what the sweeper compares `expiresAt` with */
   constructor(private readonly now: () => number = () => Math.floor(Date.now() / 1000)) {}
@@ -150,6 +152,15 @@ export class MemoryStore implements Store, ContactStore {
     if (!file || !this.waiting.get(fileId)?.has(to) || file.expiresAt <= now) return undefined;
     return { fileId, from: file.from, to, size: file.size, expiresAt: file.expiresAt };
   }
+  async countDownloadLink(to: DeviceId, fileId: string, max: number): Promise<boolean> {
+    if (!this.waiting.get(fileId)?.has(to)) return false;
+    const given = this.linksGiven.get(fileId) ?? new Map<DeviceId, number>();
+    const count = given.get(to) ?? 0;
+    if (count >= max) return false;
+    given.set(to, count + 1);
+    this.linksGiven.set(fileId, given);
+    return true;
+  }
   async releaseFile(to: DeviceId, fileId: string): Promise<boolean> {
     const waiting = this.waiting.get(fileId);
     if (!waiting?.delete(to)) return false;
@@ -169,6 +180,7 @@ export class MemoryStore implements Store, ContactStore {
   private forgetFile(fileId: string): void {
     this.files.delete(fileId);
     this.waiting.delete(fileId);
+    this.linksGiven.delete(fileId);
   }
 
   /** Nothing about a deleted message is kept, not even that it was delivered. */

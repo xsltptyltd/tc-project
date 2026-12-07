@@ -13,7 +13,8 @@
 //   file                    PK FILE#<fileId>               SK FILE
 //                           who sends it, to whom, its size; `ttl` = its expiry (D22)
 //   file grant, one per     PK DEVICE#<to>                 SK FILE#<fileId>
-//     receiver              gone once that receiver has the file (D24)
+//     receiver              gone once that receiver has the file (D24); `links` counts
+//                           the download links it was given (D27)
 //
 // Tested without AWS: the item shaping directly, and the whole class through an
 // in-memory stand-in for the DynamoDB client (test/fake-dynamodb.ts), with the same
@@ -165,7 +166,8 @@ export function grantKey(to: DeviceId, fileId: string) {
 
 export function grantItem(file: FileRecord, to: DeviceId) {
   const grant: FileGrant = { fileId: file.fileId, from: file.from, to, size: file.size, expiresAt: file.expiresAt };
-  return { ...grantKey(to, file.fileId), ...grant, ttl: file.expiresAt };
+  // `links`: download links given so far, counted by countDownloadLink (D27).
+  return { ...grantKey(to, file.fileId), ...grant, links: 0, ttl: file.expiresAt };
 }
 
 export function grantFrom(item: Record<string, unknown>): FileGrant {
@@ -356,6 +358,33 @@ export class DynamoStore implements Store, ContactStore {
     // Expiry is enforced on read, because TTL deletion can lag by days (D8).
     if (!Item || (Item.expiresAt as number) <= now) return undefined;
     return grantFrom(Item);
+  }
+
+  async countDownloadLink(to: DeviceId, fileId: string, max: number): Promise<boolean> {
+    const { Item } = await this.db.send(
+      new GetCommand({ TableName: this.table, Key: grantKey(to, fileId), ConsistentRead: true }),
+    );
+    if (!Item) return false;
+    const given = Item.links as number;
+    if (given >= max) return false;
+    try {
+      await this.db.send(
+        new UpdateCommand({
+          TableName: this.table,
+          Key: grantKey(to, fileId),
+          UpdateExpression: 'SET links = :next',
+          // Only from the count just read: of two links asked for at the same moment, one
+          // is counted and the other refused — never two given for one counted. It also
+          // fails if the grant has gone meanwhile.
+          ConditionExpression: 'links = :given',
+          ExpressionAttributeValues: { ':next': given + 1, ':given': given },
+        }),
+      );
+      return true;
+    } catch (error) {
+      if (conditionFailed(error)) return false;
+      throw error;
+    }
   }
 
   async releaseFile(to: DeviceId, fileId: string): Promise<boolean> {

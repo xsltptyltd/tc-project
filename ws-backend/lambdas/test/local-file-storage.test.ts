@@ -174,6 +174,26 @@ describe('the local file storage', () => {
     expect(contents(root)).toEqual([fileId]);
   });
 
+  it('lets a page in a browser use its links: any origin, and a preflight answered without touching anything', async () => {
+    const { files, root } = await serverWithFiles();
+    const fileId = newFileId();
+    const upload = await files.createUploadLink(fileId, { size: 3, expiresInSeconds: 60 });
+    const preflight = await fetch(upload.url, {
+      method: 'OPTIONS',
+      headers: { Origin: 'http://localhost:8081', 'Access-Control-Request-Method': 'PUT' },
+    });
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get('access-control-allow-origin')).toBe('*');
+    expect(preflight.headers.get('access-control-allow-methods')).toBe('GET, PUT');
+    expect(contents(root)).toEqual([]);
+    const put = await fetch(upload.url, { method: 'PUT', body: new Uint8Array([1, 2, 3]) });
+    expect(put.headers.get('access-control-allow-origin')).toBe('*');
+    // A refusal can be read by the page too, not only a success.
+    const refused = await fetch(`${upload.url}x`);
+    expect(refused.status).toBe(403);
+    expect(refused.headers.get('access-control-allow-origin')).toBe('*');
+  });
+
   it('finds nothing outside its directory, and not its key', async () => {
     const { server } = await serverWithFiles();
     const base = `http://127.0.0.1:${server.port}/files/`;
@@ -300,6 +320,12 @@ describe('the local server', () => {
     const link = await files.createDownloadLink(newFileId(), { expiresInSeconds: 60 });
     expect(link.url.startsWith(`http://127.0.0.1:${server.port}/files/`)).toBe(true);
     expect((await fetch(link.url)).status).toBe(404);
+  });
+
+  it('points its links where it is told the devices reach it, when that is not this machine', async () => {
+    server = await startLocalServer(0, '127.0.0.1', { filesRoot: newRoot(), filesUrl: 'http://192.168.1.20:8787' });
+    const link = await server.files!.createDownloadLink(newFileId(), { expiresInSeconds: 60 });
+    expect(link.url.startsWith('http://192.168.1.20:8787/files/')).toBe(true);
   });
 
   it('has no files without a directory, and answers http as before', async () => {

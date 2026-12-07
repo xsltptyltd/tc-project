@@ -23,6 +23,8 @@
     "cli/src",
     "cli/test",
     "vitest.config.mts",
-    "vitest.s3.config.mts"
+    "vitest.s3.config.mts",
+    "vitest.e2e.config.mts",
+    "mobile-app/e2e"
   ]
 }

@@ -12,6 +12,7 @@
   "scripts": {
     "test": "vitest run",
     "test:s3": "vitest run --config vitest.s3.config.mts",
+    "test:e2e": "vitest run --config vitest.e2e.config.mts",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "dev:server": "tsx ws-backend/lambdas/local/main.ts",
     "file-links": "tsx ws-backend/lambdas/local/file-links.ts",

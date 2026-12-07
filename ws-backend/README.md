@@ -76,12 +76,20 @@ them on its own port under `/files/` and keeps the files in `TC_FILES` (default
 ciphertext. An upload link takes exactly the size it was made for: a presigned S3 PUT
 signs the length.
 
+The links point at this machine (`http://127.0.0.1:8787`): right for the CLI, a browser,
+and an emulator whose port is forwarded. For anything else, say where the devices reach
+the server: `HOST=0.0.0.0 TC_FILES_URL=http://192.168.1.20:8787 npm run dev:server` for
+a phone on the same network. The links can be used from a page in a browser too (the app
+run as a web page): every answer allows any origin, since a link is all it takes to use
+it anyway.
+
 Only between contacts, and a file uploaded once can go to several (D24): each receiver
 has a grant of its own, until it says it has the file (`file_ack`) — then it gets no
 link for it again, while the others still can. After the last, the file is deleted at
 once; otherwise it lasts as long as a message, 24 hours, then the sweeper deletes its
 bytes. Links last 2 minutes: `FILE_LINK_TTL_SECONDS=300 npm run dev:server` gives five
-(the most). Between CLI profiles, see `cli/README.md` (`send-file`, and `chat` receiving
+(the most). A download link lasts 30 seconds at most, and a receiver is given 3 for one
+file, no more (D27). Between CLI profiles, see `cli/README.md` (`send-file`, and `chat` receiving
 files); `npm run simulate-file-exchange` sends files between five people, one offline.
 
 The storage alone — no devices, no contacts — can be tried with `file-links`, which

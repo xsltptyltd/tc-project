@@ -27,6 +27,18 @@ export const INVITATION_TTL_MAX_SECONDS = 300;
 export const FILE_LINK_TTL_SECONDS = 2 * 60;
 /** A link is a bearer secret: it must stay short-lived, whatever the setting. */
 export const FILE_LINK_TTL_MAX_SECONDS = 5 * 60;
+/**
+ * How long a download link lasts: shorter than an upload link, because it is used at once
+ * — a storage checks a link when a download starts, not while it runs — and until it
+ * expires it can be used any number of times, by anyone holding it (D27).
+ */
+export const FILE_DOWNLOAD_LINK_TTL_SECONDS = 30;
+/**
+ * The most download links one receiver is given for one file: one, and two more for a
+ * download that failed. Without it, a receiver could ask for links without end, and every
+ * download is paid for (D27).
+ */
+export const FILE_DOWNLOAD_LINKS_MAX = 3;
 /** The largest file: S3's limit on a single PUT, 5 GiB. */
 export const FILE_MAX_BYTES = 5 * 1024 ** 3;
 /**
@@ -291,7 +303,8 @@ export type ClientAction = z.infer<typeof ClientActionSchema>;
  * is never said.
  * `not_a_contact`: a message, or a file, to someone who is not a contact of the sender (D19).
  * `file_invalid`: a download link for a file that is unknown, expired, not sent to this
- * device, or from someone no longer its contact. Which of these is never said.
+ * device, from someone no longer its contact, or that this device was already given
+ * FILE_DOWNLOAD_LINKS_MAX links for. Which of these is never said.
  * `files_unavailable`: this backend has nowhere to keep files.
  */
 export type ErrorCode =

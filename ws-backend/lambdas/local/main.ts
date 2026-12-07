@@ -21,6 +21,9 @@ import { startLocalServer } from './server';
 // stand-in for the DynamoDB client (test/fake-dynamodb.ts) — not to AWS.
 // TC_FILES is where uploaded files are kept (default ./.tc-files), with the key that signs
 // their links; `npm run file-links` makes links with the same key (D22).
+// TC_FILES_URL=http://192.168.1.20:8787 is where the links to those files point, when the
+// devices do not reach this server at 127.0.0.1: a phone on the same network (with
+// HOST=0.0.0.0), or an Android emulator without port forwarding (http://10.0.2.2:8787).
 // TC_S3_ENDPOINT=http://127.0.0.1:9000 keeps them on a local S3 instead — `npm run dev:s3`
 // — in the bucket TC_S3_BUCKET (default tc-local-files), through the S3 FileStorage the
 // Lambdas use (D25).
@@ -44,6 +47,11 @@ if (storeName !== 'memory' && storeName !== 'dynamodb') {
 }
 
 const filesRoot = resolve(process.env.TC_FILES ?? './.tc-files');
+const filesUrl = process.env.TC_FILES_URL;
+if (filesUrl !== undefined && !/^https?:\/\/[^/?#]+$/.test(filesUrl)) {
+  console.error('TC_FILES_URL must be an address like http://192.168.1.20:8787, with nothing after the port');
+  process.exit(1);
+}
 const s3Endpoint = process.env.TC_S3_ENDPOINT;
 const s3Bucket = process.env.TC_S3_BUCKET ?? 'tc-local-files';
 
@@ -72,7 +80,7 @@ files
       messageTtlSeconds: ttl,
       invitationTtlSeconds: invitationTtl,
       fileLinkTtlSeconds: fileLinkTtl,
-      ...(s3 ? { files: s3 } : { filesRoot }),
+      ...(s3 ? { files: s3 } : { filesRoot, ...(filesUrl !== undefined && { filesUrl }) }),
       ...(storeName === 'dynamodb' && { store: new DynamoStore('tc-local', new FakeDynamoDB(100)) }),
     }),
   )
@@ -82,6 +90,6 @@ files
         `invitations valid ${invitationTtl} s, ` +
         (storeName === 'dynamodb' ? 'store: DynamoDB (stand-in client, not AWS)' : 'store: memory') +
         `, file links valid ${fileLinkTtl} s, ` +
-        (s3Endpoint ? `files on S3 at ${s3Endpoint}, bucket ${s3Bucket}` : `files kept in ${filesRoot} (http://…/files/)`),
+        (s3Endpoint ? `files on S3 at ${s3Endpoint}, bucket ${s3Bucket}` : `files kept in ${filesRoot} (${filesUrl ?? 'http://…'}/files/)`),
     );
   });

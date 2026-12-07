@@ -30,6 +30,7 @@ import { RecentIds, RecentMap } from './recent-ids';
 import { memorySentBook, type SentBook } from './sent-book';
 
 export * from './contacts';
+export * from './file-transfer';
 export * from './invitation';
 export * from './proximity';
 export * from './recent-ids';

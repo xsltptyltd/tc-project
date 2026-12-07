@@ -265,6 +265,40 @@ describe.each(stores)('a store %s', (_name, newStore) => {
       return { fileId, from, to, size, expiresAt };
     };
 
+    it('counts the download links given to a receiver, up to a maximum, each receiver apart (D27)', async () => {
+      const store = newStore();
+      await store.putFile(file({ to: [bob, carol] }));
+      expect(await store.countDownloadLink(bob, F, 2)).toBe(true);
+      expect(await store.countDownloadLink(bob, F, 2)).toBe(true);
+      expect(await store.countDownloadLink(bob, F, 2)).toBe(false);
+      expect(await store.countDownloadLink(bob, F, 2)).toBe(false); // a refusal is not counted, nor undone
+      expect(await store.countDownloadLink(carol, F, 2)).toBe(true);
+      // The grant itself is untouched by the counting.
+      expect(await store.getFile(bob, F, NOW)).toEqual(grant(bob, { to: [bob, carol] }));
+    });
+
+    it('counts no link for anyone without a grant: the sender, a stranger, an unknown file, a file received', async () => {
+      const store = newStore();
+      await store.putFile(file());
+      expect(await store.countDownloadLink(alice, F, 3)).toBe(false);
+      expect(await store.countDownloadLink(dave, F, 3)).toBe(false);
+      expect(await store.countDownloadLink(bob, G, 3)).toBe(false);
+      await store.releaseFile(bob, F);
+      expect(await store.countDownloadLink(bob, F, 3)).toBe(false);
+    });
+
+    it('never gives more links than the maximum, however many are asked for at once (D27)', async () => {
+      const store = newStore();
+      await store.putFile(file());
+      const answers = await Promise.all(Array.from({ length: 8 }, () => store.countDownloadLink(bob, F, 3)));
+      expect(answers.filter(Boolean).length).toBeLessThanOrEqual(3);
+      expect(answers.filter(Boolean).length).toBeGreaterThanOrEqual(1);
+      // Asked one after the other, the rest of the count is still there — and no more.
+      const more = [];
+      for (let n = 0; n < 4; n++) more.push(await store.countDownloadLink(bob, F, 3));
+      expect([...answers, ...more].filter(Boolean).length).toBe(3);
+    });
+
     it('gives a receiver its grant: the file, as seen by that receiver', async () => {
       const store = newStore();
       await store.putFile(file());

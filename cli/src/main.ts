@@ -78,7 +78,8 @@ const USAGE = `usage:
                                    decrypt it, only if nothing in it was changed; writes
                                    <file> without .enc, never over an existing file
   <contact> is an alias, a label or a device id; quote an alias with spaces in it.
-  A file waits for each receiver until they have it, a day at most; links last 2 minutes.
+  A file waits for each receiver until they have it, a day at most. An upload link lasts
+  2 minutes; a download link 30 seconds, and you are given 3 for one file, no more.
 
 environment:
   TC_URL   websocket url (default ws://127.0.0.1:8787)
@@ -150,7 +151,8 @@ function describeFileError(error: unknown): string {
   if (error instanceof NotAContact) return 'they are not one of your contacts';
   if (error instanceof ServerError) {
     const reasons: Partial<Record<string, string>> = {
-      file_invalid: 'the server has no such file for you: expired, already received, or its sender removed you',
+      file_invalid:
+        'the server has no such file for you: expired, already received, asked for too many times, or its sender removed you',
       files_unavailable: 'this server keeps no files',
       not_a_contact: 'they are not one of your contacts',
     };
@@ -414,6 +416,7 @@ async function main(): Promise<void> {
       if (error instanceof ServerError && error.code === 'file_invalid') {
         fail(
           'no such file for you: the id is wrong, it was sent to someone else, you already have it, ' +
+            'you asked for its link too many times (3 at most), ' +
             'it expired (a day at most), or its sender is no longer your contact',
         );
       }

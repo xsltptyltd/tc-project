@@ -4,7 +4,13 @@
 // real links are tested in file-storage-contract.test.ts, the whole path in tc-client's
 // e2e-files.test.ts.
 import { describe, expect, it } from 'vitest';
-import { FILE_LINK_TTL_SECONDS, MESSAGE_TTL_SECONDS, type ServerEvent } from 'tc-protocol';
+import {
+  FILE_DOWNLOAD_LINK_TTL_SECONDS,
+  FILE_DOWNLOAD_LINKS_MAX,
+  FILE_LINK_TTL_SECONDS,
+  MESSAGE_TTL_SECONDS,
+  type ServerEvent,
+} from 'tc-protocol';
 import { onConnect } from '../src/core/connections';
 import { isFileId } from '../src/core/files';
 import { onMessage } from '../src/core/router';
@@ -136,7 +142,7 @@ describe('an upload link', () => {
 });
 
 describe('a download link', () => {
-  it('is given to a receiver: who sent it, its size, a link for two minutes', async () => {
+  it('is given to a receiver: who sent it, its size, a link for half a minute', async () => {
     const t = await world();
     const { fileId } = await aliceSends(t, [bob], 2048);
     t.clock.now = NOW + 3600; // an hour later: Bob was offline
@@ -146,8 +152,8 @@ describe('a download link', () => {
       fileId,
       from: alice,
       size: 2048,
-      url: `https://files.test/download/${fileId}?until=${NOW + 3600 + FILE_LINK_TTL_SECONDS}`,
-      expiresIn: FILE_LINK_TTL_SECONDS,
+      url: `https://files.test/download/${fileId}?until=${NOW + 3600 + FILE_DOWNLOAD_LINK_TTL_SECONDS}`,
+      expiresIn: FILE_DOWNLOAD_LINK_TTL_SECONDS,
     });
   });
 
@@ -157,6 +163,43 @@ describe('a download link', () => {
     t.clock.now = NOW + DAY - 30;
     await onMessage(t.deps, 'conn-b', downloadLink(fileId));
     expect(last(t, 'conn-b')).toMatchObject({ type: 'download_link', expiresIn: 30 });
+  });
+
+  it('is shorter than an upload link, whatever the backend’s setting for links (D27)', async () => {
+    const t = await world({ fileLinkTtlSeconds: 300 });
+    const { fileId, expiresIn } = await aliceSends(t);
+    expect(expiresIn).toBe(300);
+    await onMessage(t.deps, 'conn-b', downloadLink(fileId));
+    expect(last(t, 'conn-b')).toMatchObject({ type: 'download_link', expiresIn: FILE_DOWNLOAD_LINK_TTL_SECONDS });
+  });
+
+  it('is given a few times for one file, then refused like any other, and nothing more is signed (D27)', async () => {
+    const t = await world();
+    const { fileId } = await aliceSends(t);
+    for (let n = 0; n < FILE_DOWNLOAD_LINKS_MAX; n++) expect(await canDownload(t, 'conn-b', fileId)).toBe(true);
+    expect(await canDownload(t, 'conn-b', fileId)).toBe(false);
+    expect(last(t, 'conn-b')).toEqual(fileInvalid);
+    expect(t.fileStorage.downloads).toHaveLength(FILE_DOWNLOAD_LINKS_MAX);
+    // Still refused later: the count is for the file, not for a period.
+    t.clock.now = NOW + 3600;
+    expect(await canDownload(t, 'conn-b', fileId)).toBe(false);
+  });
+
+  it('is counted for each receiver apart, and for each file apart (D27)', async () => {
+    const t = await world();
+    const shared = await aliceSends(t, [bob, carol]);
+    const other = await aliceSends(t, [bob]);
+    for (let n = 0; n < FILE_DOWNLOAD_LINKS_MAX; n++) await canDownload(t, 'conn-b', shared.fileId);
+    expect(await canDownload(t, 'conn-b', shared.fileId)).toBe(false);
+    expect(await canDownload(t, 'conn-c', shared.fileId)).toBe(true);
+    expect(await canDownload(t, 'conn-b', other.fileId)).toBe(true);
+  });
+
+  it('is not counted when it is refused: a stranger asking uses up nobody’s links (D27)', async () => {
+    const t = await world();
+    const { fileId } = await aliceSends(t);
+    for (let n = 0; n < 10; n++) expect(await canDownload(t, 'conn-c', fileId)).toBe(false);
+    for (let n = 0; n < FILE_DOWNLOAD_LINKS_MAX; n++) expect(await canDownload(t, 'conn-b', fileId)).toBe(true);
   });
 
   it('is refused once the file has expired, and nothing is signed', async () => {
