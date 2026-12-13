@@ -574,6 +574,14 @@ Either person can end a contact, for both (D5). Since each device keeps its own 
   whose every contact removed them while they were offline keeps those names until they
   try to write, and is refused. A single contact, or some among several, is still
   dropped as above.
+- **Groups they share (D28): the one who removes leaves — unless they made the group, and then the
+  other is taken out.** The group is made of people who have all met each other; when two of them
+  stop being contacts it cannot stay as it is. The one who removed goes, as their own act; the
+  creator alone stays, because it is the creator's group. A contact that ends *for them* — it
+  was the other who removed this device, or a device that was away learns it at its next sync —
+  works the same way read from the other side: if they made the group, this device is taken out;
+  otherwise they left, and are gone from its list. Quiet, like the contact (D21): nothing printed
+  to the one taken out. The others in the group are told (D28).
 - **Removing someone who is not a contact does nothing.** The answer is the same
   `removed`, but nothing is deleted and nobody is told: a device cannot make the backend
   write to one it never met.
@@ -1075,6 +1083,8 @@ and its receipts, `cli/src/chat-receipts.ts`), and the phone (its record in secu
 storage, the thread; a file receipt is sent once a file is verified and kept, and "they
 have the file" shown under one sent).
 
+A third kind of receipt, for a group invitation seen, is in D28; it follows these rules.
+
 ## D27 — Download links are few and short: what a download can cost is bounded
 
 Every byte downloaded from S3 is paid for. A download link cannot be made single-use or
@@ -1106,3 +1116,6 @@ quota per device, and an alarm on the deployment's bill with a switch that stops
 links, are not built. Closing it completely needs something in front of S3 that counts
 requests — CloudFront with signed URLs and a rate rule — or downloads through a server of
 ours, which D22 avoids.
+
+## D28 — A group exists only on its members' devices; each device checks it, and the creator is told
+

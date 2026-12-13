@@ -365,7 +365,7 @@ describe('cli chat without --with-receipt: receipts only at "> seen" (D26)', () 
     await settled(a);
     expect(a.lines).toEqual([]);
 
-    expect(await b.receipts.seen()).toEqual({ messages: 2, files: 1 });
+    expect(await b.receipts.seen()).toEqual({ messages: 2, files: 1, invitations: 0 });
     await expect.poll(() => a.lines.length).toBe(3);
     expect(a.lines).toEqual(['> read: "hello"', '> read: [file: photo.png]', '> BB has [file: photo.png]']);
   });
@@ -392,14 +392,14 @@ describe('cli chat without --with-receipt: receipts only at "> seen" (D26)', () 
     const b = await chat(bob!, { ...manual, auto: false });
     await expect.poll(() => b.messages.length).toBe(1);
     b.receipts.printed(b.messages[0]!); // on screen; the download not finished
-    expect(await b.receipts.seen()).toEqual({ messages: 1, files: 0 });
+    expect(await b.receipts.seen()).toEqual({ messages: 1, files: 0, invitations: 0 });
     await expect.poll(() => a.lines).toEqual(['> read: [file: late.png]']);
 
     await receiveFile(b.client, b.messages[0]!, join(dir, 'received', 'bob'));
     b.receipts.saved(b.messages[0]!);
     await settled(a);
     expect(a.has()).toEqual([]); // saved, but not yet said
-    expect(await b.receipts.seen()).toEqual({ messages: 0, files: 1 });
+    expect(await b.receipts.seen()).toEqual({ messages: 0, files: 1, invitations: 0 });
     await expect.poll(a.has).toEqual(['> BB has [file: late.png]']);
   });
 
@@ -409,8 +409,8 @@ describe('cli chat without --with-receipt: receipts only at "> seen" (D26)', () 
     await a.client.send(id(bob!), 'once');
     const b = await chat(bob!, manual);
     await expect.poll(() => b.messages.length).toBe(1);
-    expect(await b.receipts.seen()).toEqual({ messages: 1, files: 0 });
-    expect(await b.receipts.seen()).toEqual({ messages: 0, files: 0 });
+    expect(await b.receipts.seen()).toEqual({ messages: 1, files: 0, invitations: 0 });
+    expect(await b.receipts.seen()).toEqual({ messages: 0, files: 0, invitations: 0 });
     await expect.poll(() => a.reads().length).toBe(1);
     await settled(b);
     await settled(a);
@@ -443,7 +443,7 @@ describe('cli chat without --with-receipt: receipts only at "> seen" (D26)', () 
     await c.client.send(id(alice!), 'from carol');
     const a = await chat(alice!, manual);
     await expect.poll(() => a.messages.length).toBe(2);
-    expect(await a.receipts.seen()).toEqual({ messages: 2, files: 0 });
+    expect(await a.receipts.seen()).toEqual({ messages: 2, files: 0, invitations: 0 });
     await expect.poll(b.reads).toEqual([expect.stringMatching(/^> read by AZ: your message sent today/)]);
     await expect.poll(c.reads).toEqual([expect.stringMatching(/^> read by AZ: your message sent today/)]);
   });
@@ -499,11 +499,50 @@ describe('cli chat without --with-receipt: receipts only at "> seen" (D26)', () 
     const dropped = new Promise<void>((resolve) => b.client.onContactRemoved(() => resolve()));
     await a.client.removeContact(id(bob!));
     await dropped;
-    expect(await b.receipts.seen()).toEqual({ messages: 0, files: 0 });
+    expect(await b.receipts.seen()).toEqual({ messages: 0, files: 0, invitations: 0 });
     await settled(b);
     await settled(a);
     expect(receiptsWaitingFor(alice!)).toEqual([]);
     expect(a.lines).toEqual([]);
     expect(b.lines).toEqual([]);
+  });
+});
+
+describe('group invitations in a chat (D28)', () => {
+  it('`> seen` tells the creator, once; --with-receipt does it as they are printed', async () => {
+    const [alice, bob, carol] = await people('BB', 'CD');
+    const mk = (person: Person) => {
+      const client = new TcClient(person.identity, server.url, person.book, person.sent);
+      clients.push(client);
+      return client;
+    };
+    server.store.addContact(bob.identity.deviceId, carol.identity.deviceId);
+    await bob.book.put({ deviceId: carol.identity.deviceId, initials: 'CD', label: 'CD' });
+    await carol.book.put({ deviceId: bob.identity.deviceId, initials: 'BB', label: 'BB' });
+
+    const creator = mk(alice);
+    const told: string[] = [];
+    creator.onGroupStatus((_status, from, what) => told.push(`${from.name} ${what}`));
+    await creator.connect();
+
+    // Bob says it at `> seen`; Carol by itself.
+    const wire = async (person: Person, automatic: boolean) => {
+      const client = mk(person);
+      const receipts = new ChatReceipts(client, () => {}, { automatic });
+      client.onGroupInvite((invitation) =>
+        receipts.invitationPrinted({ from: invitation.creator.deviceId, id: invitation.messageId }),
+      );
+      await client.connect();
+      return receipts;
+    };
+    const [bobReceipts, carolReceipts] = [await wire(bob, false), await wire(carol, true)];
+    await creator.createGroup([bob.identity.deviceId, carol.identity.deviceId]);
+
+    await expect.poll(() => told).toEqual(['CD seen']); // Carol's, by itself
+    expect(await bobReceipts.seen()).toEqual({ messages: 0, files: 0, invitations: 1 });
+    await expect.poll(() => told.sort()).toEqual(['BB seen', 'CD seen']);
+    expect(await bobReceipts.seen()).toEqual({ messages: 0, files: 0, invitations: 0 }); // once
+    await carolReceipts.flush();
+    expect(told).toHaveLength(2);
   });
 });

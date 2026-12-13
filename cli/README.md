@@ -162,6 +162,157 @@ away, your receipt waits for them, and `> delete` leaves it there: having read s
 cannot be taken back (D26). The server keeps to this whatever a client asks — by
 `> delete`, or by naming the receipt.
 
+## Groups, first step: `group-create` and `groups`
+
+A group is people who have all met each other (`design/DECISIONS.md` D28). Alice has met
+BB and CD:
+
+```
+npm run cli -- group-create alice --to BB --to CD
+group "AZ - BB - CD" proposed, id 3vQeJm1z9yq0mX0h3F9K2w
+  invitation sent to BB and CD; each waits a day at most
+  The group is pending. Each of them checks, with their own contacts, that they have met everyone else
+  in it — the server was not asked, and knows nothing of the group. One who has not says so
+  by itself, when online, and the group cannot be created (see: cli groups, or cli chat).
+```
+
+**A group has no name to choose.** Its members see everyone's initials — or the nickname they
+gave — joined by ` - `, in the order the creator listed them: `AZ - BB - CD`. Each sees their
+own names: to Bob, who calls Alice "Coach", it is `Coach - BB - CD`. A group is **three people
+at least**, you included — `--to` twice or more — and at most 51. Only your own contacts can
+be asked. Each invitation is an ordinary encrypted
+message — the server cannot tell it from a chat message, and keeps it as long as any
+other, a day at most. In `cli chat`, each person sees it, and whether they can join:
+
+```
+< AZ  invites you to the group "AZ - BB - CD" — you know everyone in it
+```
+
+or, when they have not met everyone — a `?` stands for each, and that is all they know of them:
+
+```
+< AZ  invites you to the group "AZ - BB - ?" — you cannot join: you have not met 1 person in it
+  AZ is told that you cannot join — and not why, or who you have not met
+```
+
+That last line is true: their device tells Alice, by itself and at once, in an encrypted
+message of its own — not who they have not met. All or nothing: one who cannot join, and
+the group cannot be created. Alice sees it whenever she is next online, in `cli chat` or in:
+
+```
+npm run cli -- groups alice
+> group "AZ - BB - CD" cannot be created: BB has not met everyone in it
+alice (AZ) — 1 group proposed
+  AZ - BB - CD  cannot be created  BB has not met everyone in it  id 3vQeJm1z9yq0mX0h3F9K2w
+```
+
+**Seen.** An invitation someone saw, and said so with `> seen` in their chat — or by itself
+with `--with-receipt` — is said to you the same way, as a third kind of receipt after read
+and downloaded (`design/DECISIONS.md` D28): `> BB has seen the invitation to the group
+"AZ - BB - CD"`, and `seen by BB` in the table. Never when it merely arrives. It settles nothing:
+seen is not joined.
+
+### Joining and declining
+
+An invitation is **kept** on your profile until you answer it or it is a day old — the server
+forgot it when your chat acknowledged it — in `.tc/<name>.invitations.json`. List them, and answer:
+
+```
+npm run cli -- invitations bob
+bob (BB) — 1 group invitation
+  AZ - BB - CD  to answer  from AZ: npm run cli -- join bob 4meBrwce   or   decline  id 4meBrwceEr8uH5B2mBEDuQ
+
+npm run cli -- join bob 4meBrw          # any unique start of the id, 4 letters at least
+you joined the group "AZ - BB - CD"
+npm run cli -- decline carol 4meBrw     # a choice: alice is told it as one, and the group cannot be created
+```
+
+You can only join a group whose members you have all met — as your contacts are *now* — and answer
+once. Alice sees each answer, and when the last one has joined, **the group is created**:
+
+```
+npm run cli -- groups alice
+> BB has joined the group "AZ - BB - CD"
+> CD has joined the group "AZ - BB - CD"
+> group "AZ - BB - CD" is created: everyone joined
+alice (AZ) — 1 group proposed
+  AZ - BB - CD  created  everyone joined: BB and CD  id 4meBrwceEr8uH5B2mBEDuQ
+alice is in 1 group
+  AZ - BB - CD  id 4meBrwceEr8uH5B2mBEDuQ
+```
+
+Alice then tells each of them — whenever they are next online, in `cli chat`, `invitations` or
+`groups` — `> group "AZ - BB - CD" is created: everyone joined — you are in it`, and the group is in
+their `cli groups` too (`.tc/<name>.members.json`, for good). If the group **cannot** be created —
+someone declined, could not join, could not be asked, or stopped being a contact — those who had
+joined, and those who had not answered, are told instead: `> group "…" cannot be created: AZ says
+so`.
+
+Until then a group is **pending** (`asked BB and CD; seen by BB; joined: nobody yet`); after a
+day with neither, **expired**. The proposals are kept in `.tc/<name>.groups.json` — ids and device
+ids — and an answer is believed only for a group you proposed, from someone you invited to it,
+once (`design/DECISIONS.md` D28).
+
+### Removing a contact you share a group with
+
+**The one who removes leaves the group — unless they made it, and then the other is taken out**
+(`design/DECISIONS.md` D21, D28):
+
+```
+npm run cli -- remove bob CD        # bob did not make "AZ - BB - CD"
+removed CD: you are no longer contacts, …
+you left the group "AZ - BB - CD": you removed someone in it, and did not make it
+
+npm run cli -- remove alice CD      # alice made it
+CD is out of the group "AZ - BB - CD": you made it, so you stay
+```
+
+The others in the group are told, the next time they are online: `> BB left the group "AZ - CD"`, or
+`> CD was taken out of the group "AZ - BB" by AZ`. The one taken out is not told, as with any contact
+that is removed (D21): the group is simply gone from their `cli groups`. A group with one other
+person left is gone; with two, it is still a group.
+
+### By hand: four people, two terminals each
+
+The whole of it, from nothing. The server in one terminal (`npm run dev:server`), then, from
+the repository root:
+
+```
+# once: four people, with initials
+for n in alice:AZ bob:BB carol:CD erin:EF; do npm run -s cli -- init ${n%%:*}; npm run -s cli -- initials ${n%%:*} ${n##*:}; done
+
+# everyone meets alice, and bob meets carol — not erin and carol. In two terminals, each time,
+# inside the 20 seconds the code lasts (the code is printed by the first, and passed to the second):
+TC_ROOM=1 npm run cli -- invite alice                       # prints: accept <name> tc1.…
+TC_ROOM=1 npm run cli -- accept bob tc1.…                   # …and so for carol, erin; then
+TC_ROOM=1 npm run cli -- invite bob                         # bob and carol
+TC_ROOM=1 npm run cli -- accept carol tc1.…
+
+npm run cli -- contacts alice                               # BB, CD, EF
+
+# a group that works: alice, bob, carol — bob and carol have met
+npm run cli -- group-create alice --to BB --to CD           # group "AZ - BB - CD" proposed
+npm run cli -- chat bob --to AZ                             # < AZ  invites you to the group "AZ - BB - CD" …
+> seen                                                      #   type it: alice is told
+npm run cli -- groups alice                                 # pending; seen by BB
+npm run cli -- join bob <the start of the id>               # and the same for carol, from her own profile
+npm run cli -- groups alice                                 # > group "AZ - BB - CD" is created: everyone joined
+npm run cli -- groups bob                                   # bob is in 1 group: AZ - BB - CD
+
+# a group that cannot be: erin has not met carol
+npm run cli -- group-create alice --to EF --to CD
+npm run cli -- chat erin --to AZ                            # … you cannot join: you have not met 1 person in it
+npm run cli -- groups alice                                 # > group "AZ - EF - CD" cannot be created: EF has not met everyone in it
+
+# what is refused, before anything is sent
+npm run cli -- group-create alice --to BB                   # a group is at least 3 people
+```
+
+Everything is in `.tc/`: `alice.json` (keys, initials, contacts), `alice.sent.json` (what she
+sent, and to whom), `alice.groups.json` (the groups she proposed, who was invited, who said
+what), `alice.invitations.json` (those she was invited to, until answered) and `alice.members.json`
+(the groups she is in). Look at them, or delete one to start over (`rm .tc/alice*`).
+
 ## Sending a file
 
 A file goes in a message. It is encrypted on your side with a key of its own, uploaded
@@ -316,6 +467,68 @@ exactly one read receipt; not shown, none; a file had, exactly one file receipt 
 receiver; once the contact ended, nothing either way. Anything else is a `PROBLEM`, and the
 run fails. The story is fixed — no seed. Like the other simulations, it replaces only its
 own profiles unless given `-- --replace`.
+
+## Groups between ten people: `npm run simulate-groups`
+
+The groups feature as a world to look at, and to check. With the server running:
+
+```
+npm run dev:server          # terminal 1
+npm run simulate-groups     # terminal 2
+```
+
+Ten people — alice, bob, beth (also `BB`), carol, dave, erin, frank, gina, hugo, ivan — meet in
+the library through the real invitation exchange: alice, bob, beth, carol and dave all know
+each other; erin knows alice and bob, frank only alice, gina alice and carol, hugo bob and
+carol and not alice; ivan nobody. Each opens a chat as `cli chat` does; each proposal is a
+`cli group-create`, each look at the groups a `cli groups`, each `> seen` typed. Then, scene
+by scene, each step printed and each outcome checked (`✓`, or `PROBLEM`):
+
+1. people who all know each other · 2. `> seen`, and only seen · 3. **the happy path, to the end**:
+everyone can join, sees it, joins — and the group is created, for each of the four, the same four
+devices; the final table marks it ◄ · 4. one declines: cancelled for the one who joined and the one
+who had not answered · 5. two who have not met · 6. only the people concerned speak, and the one
+who could join is told it cannot be · 7. what a group cannot be (fewer than three, a repeat,
+yourself, someone not your contact — by the CLI, and by a client that skips it) · 8. nicknames, and
+two with the same initials · 9. an invitee offline, who joins when back: created for both · 10. the
+creator away when the answers come · 11. the creator away when the last one joins: created when she
+is back · 12. an invitee closing the moment the invitation is printed · 13. the app closed before
+answering: the device kept the invitation · 14. read and seen as two receipts · 15. the server
+having lost a contact: the group cannot be made, and the others are told at once · 16. the devices
+deciding, not the server · 17. answers and results nobody should believe — from someone not invited,
+for a group never proposed, naming someone else's invitation, asked to last, repeated, changed, a
+"created" from someone who is not the creator, for a group not joined, with another list — and a lie
+nothing can check · 18. an invitation that does not list you, and one asked to last · 19. what a
+person cannot answer: what is over, what they could not join, what they do not have, what is a day
+old · 20. a proposal from yesterday · 21. a contact removed mid-proposal · 22. a contact removed in a
+group that exists: the one who removes leaves, unless they made it — the others are told, the one
+taken out is not · 23. invitations left waiting for you.
+
+It ends with every group alice proposed, with what it should be, what it is, and what each
+invitee's own device said (could it join?); any difference is a `PROBLEM` and the run fails.
+It says how many groups were created, and checks that each one is in the books of everyone in it.
+The story is fixed, with no seed. It replaces only
+its own profiles unless given `-- --replace`.
+
+**What it leaves.** The ten profiles in `.tc/`, with contacts, what was sent and the groups
+proposed, the invitations they hold and the groups they are in, and — on the server, until it
+restarts or a day passes — two proposals nobody has opened. Open them as any of the ten, and finish
+them:
+
+```
+npm run cli -- groups alice                 # a score of groups, in every state
+npm run cli -- invitations bob              # a group he can join: to answer
+npm run cli -- join bob <id>                # …and beth, and carol: on the third, it is created
+npm run cli -- groups alice                 # > group "AZ - BB - BB2 - CD" is created: everyone joined
+npm run cli -- chat erin --to AZ            # the other: erin has not met carol — her device tells alice
+```
+
+**Findings it shows**, on purpose, and which are still open (`design/DECISIONS.md` D28): on
+bob's and beth's screens two members of one group are both `BB`; a person can lie in their
+answer, and nothing can check it — it ends the group for those who joined; a group of two devices
+the server does not know are contacts is created all the same, and their messages to each other
+would be refused. **To add a feature**, add its scenes to the end of `SCENES`
+in `cli/src/simulate-groups.ts`, and what it should leave to the final table.
 
 ## Files between five people: `npm run simulate-file-exchange`
 

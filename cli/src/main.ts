@@ -4,10 +4,19 @@ import { join, relative } from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 import { FileRejected, generateIdentity, init, isFileCheck, isFileKey } from 'tc-crypto';
-import { DeviceIdSchema, FileIdSchema, FileSizeSchema, INITIALS_MAX_LENGTH, type Initials } from 'tc-protocol';
+import {
+  DeviceIdSchema,
+  FileIdSchema,
+  FileSizeSchema,
+  GROUP_MAX_MEMBERS,
+  GROUP_MIN_MEMBERS,
+  INITIALS_MAX_LENGTH,
+  type Initials,
+} from 'tc-protocol';
 import {
   AliasRefused,
   ContactList,
+  GroupRefused,
   NotAContact,
   ProximityUnavailable,
   ServerError,
@@ -20,8 +29,19 @@ import {
   DELETE_COMMAND,
   DELETED_LINE,
   FILE_COMMAND,
+  establishedLines,
+  groupChangeLine,
+  groupInviteLines,
+  groupResultLine,
+  invitationLines,
+  groupListLines,
+  groupsHeading,
+  groupStatusLine,
   incomingLine,
+  joinNames,
   parseLine,
+  removalLines,
+  proposedLines,
   savedLine,
   SEEN_COMMAND,
   seenLine,
@@ -53,15 +73,18 @@ const USAGE = `usage:
   cli alias <name> <contact> <alias>   call a contact something else, on this device only
   cli unalias <name> <contact>     back to the contact's label
   cli remove <name> <contact>      stop being contacts, on both sides: you disappear from
-                                   their list too, and messages waiting between you are deleted
+                                   their list too, and messages waiting between you are deleted.
+                                   Groups you share: you leave them — unless you made them, and
+                                   then they are taken out instead. The others in a group are told
   cli chat <name> --to <contact> [--with-receipt]
                                    connect; each line typed is sent, incoming lines are printed;
                                    "${DELETE_COMMAND}" takes back the messages they have not received
                                    yet — not that you read theirs: read receipts stay;
                                    "${FILE_COMMAND} <path>" sends them a file; files sent to you are
                                    saved in .tc/received/<name>/;
-                                   "${SEEN_COMMAND}" tells them you have seen what was printed, and
-                                   have the files saved — or, with --with-receipt, that is said
+                                   "${SEEN_COMMAND}" tells them you have seen what was printed, have
+                                   the files saved, and seen the group invitations — or, with
+                                   --with-receipt, that is said
                                    by itself as they come; yours show "> read" and "> XX has"
                                    once they say so — while you were away, the next time you chat
   cli send-file <name> --to <contact> [--to <contact>...] <file> [--text <text>]
@@ -71,6 +94,30 @@ const USAGE = `usage:
                                    a link to upload a file of exactly that size for a contact,
                                    and the file id to give them; only between contacts
   cli download-link <name> <file id>   a link to download a file a contact sent you
+  cli group-create <name> --to <contact> --to <contact> [--to <contact>...]
+                                   propose a group of you and at least ${GROUP_MIN_MEMBERS - 1} others (${GROUP_MAX_MEMBERS} people
+                                   at most) and send each an invitation to join it. It has no
+                                   name to choose: everyone sees the initials, or nicknames,
+                                   of all its members — "AZ - BB - CD". A group is made of
+                                   people who have all met each other: you can only ask your
+                                   own contacts, and each of them checks, on their own device,
+                                   that they know everyone else.
+                                   Nobody else is asked, the server included — it sees only
+                                   messages. Invitations show in "cli chat", and wait a day.
+                                   If someone has not met everyone else in it, their device
+                                   says so by itself, and the group cannot be created: all
+                                   or nothing. You see it in "cli chat" or "cli groups", once
+                                   they are online — a group is pending until then. Each
+                                   invitation someone has seen, and said so with "> seen", shows too
+  cli groups <name>                list the groups you proposed — pending, created (everyone
+                                   joined), cannot be created (and why), or expired — and the
+                                   groups you are in
+  cli invitations <name>           list the group invitations you hold: to answer, and what came
+                                   of the others. They are kept until answered, or a day old
+  cli join <name> <group id>       join a group you were invited to (any unique start of its id);
+                                   you can only join one you have met everyone in. The group is
+                                   created when everyone has, and its creator tells you
+  cli decline <name> <group id>    say no: the creator is told, and the group cannot be created
   cli encrypt-file <file> [--out <path>]
                                    encrypt a file with a new key of its own, to <file>.enc;
                                    prints the key and check value the receiver needs
@@ -86,6 +133,9 @@ environment:
   ${ROOM_VARIABLE}  the room you are in, required to invite or accept: both sides must set
            the same one. Never sent anywhere. Stands in for Bluetooth proximity.
   how long an invitation lasts is the server's setting: INVITATION_TTL_SECONDS (default 20)`;
+
+/** How long `cli groups` waits, once connected, for the answers that were waiting for it. */
+const WAITING_ANSWERS_MS = 500;
 
 const profiles = new Profiles(join(process.cwd(), '.tc'));
 const serverUrl = () => process.env.TC_URL ?? 'ws://127.0.0.1:8787';
@@ -119,11 +169,37 @@ function fail(message: string): never {
 }
 
 /**
- * A client that trusts exactly the keys in this profile's contact book (D20), and believes
- * read receipts only for what this profile recorded sending (D26).
+ * A client that trusts exactly the keys in this profile's contact book (D20), believes
+ * read receipts only for what this profile recorded sending (D26), and answers to a group
+ * only for what this profile proposed (D28).
  */
 function clientFor(name: string, profile: Profile): TcClient {
-  return new TcClient(profile, serverUrl(), profiles.contactBook(name), profiles.sentBook(name));
+  const client = new TcClient(
+    profile,
+    serverUrl(),
+    profiles.contactBook(name),
+    profiles.sentBook(name),
+    profiles.proposalBook(name),
+    profiles.invitationBook(name),
+    profiles.groupBook(name),
+  );
+  // This person's own name in the names of their groups (D28).
+  if (profile.initials) client.setOwnInitials(profile.initials);
+  return client;
+}
+
+/**
+ * What a group says to this person, printed as it comes (D28): what the people they asked
+ * answered — that they joined, declined, cannot join, saw it — and how a group they were
+ * invited to ended. Register before connecting: what waited on the server comes at once.
+ */
+function listenToGroups(client: TcClient): void {
+  client.onGroupStatus((status, from, what) => console.log(groupStatusLine(status, from, what)));
+  client.onGroupResult((invitation, result) => console.log(groupResultLine(invitation, result)));
+  client.onGroupChange((change) => {
+    const line = groupChangeLine(change);
+    if (line) console.log(line);
+  });
 }
 
 /** Connected, with contacts the other side removed meanwhile dropped (D21). */
@@ -332,10 +408,12 @@ async function main(): Promise<void> {
     const contact = await new ContactList(profiles.contactBook(name)).find(rest[0]!);
     if (!contact) fail(`${name} has no contact called "${rest[0]}" — see: npm run cli -- contacts ${name}`);
     const client = await connected(name, profile);
-    await client.removeContact(contact.deviceId);
+    const removal = await client.removeContact(contact.deviceId);
     await client.close();
     console.log(`removed ${contact.alias ? `${contact.alias} (${contact.label})` : contact.label}: you are no longer contacts,`);
     console.log('on either side, and whatever was waiting between you is deleted');
+    // The groups you shared (D28): you leave, unless you made them — then they are taken out.
+    for (const line of removalLines(contact.alias ?? contact.label, removal)) console.log(line);
     return;
   }
 
@@ -474,6 +552,115 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (command === 'group-create') {
+    let flags: { to?: string[] };
+    try {
+      ({ values: flags } = parseArgs({
+        args: rest,
+        options: { to: { type: 'string', multiple: true } },
+        strict: true,
+        allowPositionals: false,
+      }));
+    } catch (error) {
+      fail(`${error instanceof Error ? error.message : String(error)}\n\n${USAGE}`);
+    }
+    if (!flags.to?.length) fail(USAGE);
+    const profile = load(name);
+    initialsOf(name, profile); // it is one of the names in the group's name
+    // Only people in this device's own list (D20): a group is of people met in person.
+    const list = new ContactList(profiles.contactBook(name));
+    const invitees: Contact[] = [];
+    for (const who of flags.to) {
+      const contact = await list.find(who);
+      if (!contact) fail(`${name} has no contact called "${who}" — see: npm run cli -- contacts ${name}`);
+      if (!invitees.some((c) => c.deviceId === contact.deviceId)) invitees.push(contact);
+    }
+    const client = await connected(name, profile);
+    try {
+      const proposal = await client.createGroup(invitees.map((c) => c.deviceId));
+      for (const line of proposedLines(proposal)) console.log(line);
+    } catch (error) {
+      if (error instanceof GroupRefused) fail(`no group: ${error.message}`);
+      if (error instanceof NotAContact) fail('no group: someone is not one of your contacts');
+      throw error;
+    } finally {
+      await client.close();
+    }
+    return;
+  }
+
+  if (command === 'groups' || command === 'invitations') {
+    if (rest.length !== 0) fail(USAGE);
+    const profile = load(name);
+    const client = clientFor(name, profile);
+    listenToGroups(client);
+    // Invitations waiting come here too, as in a chat: printed, and kept until answered.
+    client.onGroupInvite((invitation) => {
+      for (const line of groupInviteLines(invitation, name)) console.log(line);
+    });
+    await client.connect();
+    warnIfRefused(await client.syncContacts());
+    // What was waiting comes in answer to `fetch`, which says when it starts but not when it
+    // is over, and frames are handled independently on the server (D15): give it a moment.
+    await new Promise((resolve) => setTimeout(resolve, WAITING_ANSWERS_MS));
+    await client.settleGroups(); // how a group ended, for those not yet told
+    if (command === 'groups') {
+      const groups = await client.groups();
+      const established = await client.establishedGroups();
+      await client.close();
+      console.log(groupsHeading(name, profile.initials, groups.length));
+      if (groups.length === 0) console.log(`  none: npm run cli -- group-create ${name} --to <contact> --to <contact>`);
+      for (const line of groupListLines(groups)) console.log(`  ${line}`);
+      console.log(`${name} is in ${established.length} group${established.length === 1 ? '' : 's'}`);
+      for (const line of establishedLines(established)) console.log(`  ${line}`);
+      return;
+    }
+    const held = await client.invitations();
+    await client.close();
+    console.log(`${name} (${profile.initials ?? 'no initials'}) — ${held.length} group invitation${held.length === 1 ? '' : 's'}`);
+    if (held.length === 0) console.log('  none: someone you have met proposes a group, and invites you to it');
+    for (const line of invitationLines(held, name)) console.log(`  ${line}`);
+    return;
+  }
+
+  if (command === 'join' || command === 'decline') {
+    if (rest.length !== 1) fail(USAGE);
+    const profile = load(name);
+    const client = clientFor(name, profile);
+    // What is waiting on the server comes first, and is kept, as in a chat: the invitation
+    // may not have been opened yet.
+    client.onGroupInvite((invitation) => {
+      for (const line of groupInviteLines(invitation, name)) console.log(line);
+    });
+    await client.connect();
+    warnIfRefused(await client.syncContacts());
+    await new Promise((resolve) => setTimeout(resolve, WAITING_ANSWERS_MS));
+    try {
+      const held = await client.invitations();
+      const ref = rest[0]!;
+      const matches = ref.length >= 4 ? held.filter((i) => i.groupId.startsWith(ref)) : [];
+      if (matches.length === 0) fail(`${name} holds no invitation starting ${JSON.stringify(ref)} (4 letters at least) — see: npm run cli -- invitations ${name}`);
+      if (matches.length > 1) fail(`${JSON.stringify(ref)} is the start of ${matches.length} invitations: give more of the id`);
+      const invitation = matches[0]!;
+      const done = await (command === 'join' ? client.join : client.decline).call(client, invitation.creator.deviceId, invitation.groupId);
+      if (command === 'join') {
+        console.log(`you joined the group "${done.name}"`);
+        console.log(`  ${invitation.creator.name} is told. It is created when everyone has joined, and ${invitation.creator.name} tells you;`);
+        console.log(`  see: npm run cli -- invitations ${name}, or groups`);
+      } else {
+        console.log(`you declined the group "${done.name}"`);
+        console.log(`  ${invitation.creator.name} is told: the group cannot be created, and those who joined are told so`);
+      }
+    } catch (error) {
+      if (error instanceof GroupRefused) fail(`not ${command === 'join' ? 'joined' : 'declined'}: ${error.message}`);
+      if (error instanceof NotAContact) fail('not answered: its creator is not one of your contacts any more');
+      throw error;
+    } finally {
+      await client.close();
+    }
+    return;
+  }
+
   if (command === 'chat') {
     let flags: { to?: string; 'with-receipt'?: boolean };
     try {
@@ -516,20 +703,29 @@ async function main(): Promise<void> {
         .finally(() => receiving.delete(done));
       receiving.add(done);
     });
+    // A group invitation (D28) is printed, and said to be joinable only if this person has
+    // met everyone in it; if not, their device tells the creator by itself. Joining is not
+    // built yet. And a group this person proposed, which someone cannot join, is said.
+    client.onGroupInvite((invitation) => {
+      for (const line of groupInviteLines(invitation, name)) console.log(line);
+      receipts.invitationPrinted({ from: invitation.creator.deviceId, id: invitation.messageId });
+    });
+    listenToGroups(client);
     let quitting = false;
     client.onClose(() => {
       if (!quitting) fail('connection closed');
     });
     await client.connect();
     warnIfRefused(await client.syncContacts());
+    client.settleGroups().catch(() => {}); // how a group ended, for those not yet told
     const contact = await profiles.contactBook(name).get(to.data);
     console.log(`you are    ${identity.initials ?? '?'}  ${identity.deviceId}`);
     if (contact) console.log(`writing to ${contact.alias ?? contact.label}  ${to.data}`);
     else console.log(`${to.data} is not one of your contacts: nothing you type will be sent`);
     console.log(
       withReceipt
-        ? 'receipts: what is printed here is said to be read, and files saved downloaded, as they come'
-        : `receipts: type "${SEEN_COMMAND}" to tell them you have seen what is printed, and have the files saved`,
+        ? 'receipts: what is printed here is said to be read, files saved downloaded, and group invitations seen, as they come'
+        : `receipts: type "${SEEN_COMMAND}" to tell them you have seen what is printed, have the files saved, and seen the group invitations`,
     );
     console.log('connected — type a message and press enter (ctrl-d to quit)');
     const lines = createInterface({ input: process.stdin });

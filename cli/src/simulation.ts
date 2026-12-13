@@ -96,7 +96,8 @@ export class Inbox {
 
 /**
  * The people of a simulation, online through the server at `url`, each as their profile:
- * the keys, the contact book (D20), the record of what they sent (D26).
+ * the keys, the contact book (D20), the record of what they sent (D26), the record of the
+ * groups they proposed (D28).
  */
 export class Crowd {
   private readonly clients = new Map<string, TcClient>();
@@ -129,12 +130,17 @@ export class Crowd {
    * command uses (`cli send-file`), beside the app that `connect` opened.
    */
   newClient(person: Person): TcClient {
-    return new TcClient(
+    const client = new TcClient(
       this.profiles.load(person.name),
       this.url,
       this.profiles.contactBook(person.name),
       this.profiles.sentBook(person.name),
+      this.profiles.proposalBook(person.name), // the groups they proposed (D28)
+      this.profiles.invitationBook(person.name), // the invitations they hold
+      this.profiles.groupBook(person.name), // the groups they are in
     );
+    client.setOwnInitials(person.initials); // their part in the names of their groups
+    return client;
   }
 
   client(person: Person): TcClient {

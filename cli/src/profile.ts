@@ -2,11 +2,28 @@
 // real use. It holds the identity, once set the initials, and the contact book: the keys
 // met in person (D20). Beside it, ./.tc/<name>.sent.json: what it sent, and to whom —
 // message ids, receivers and times, never text — the only messages a read receipt is
-// believed for (D26). On the phone the same things live in the platform's secure
+// believed for (D26); and ./.tc/<name>.groups.json: the groups it proposed, who was invited
+// and who said they cannot join — ids, names and device ids — the only answers believed
+// (D28); ./.tc/<name>.invitations.json: the group invitations it holds, until answered or
+// a day old; and ./.tc/<name>.members.json: the groups it is in (D28). On the phone the same things live in the platform's secure
 // storage instead (mobile-app/src/identity.ts, mobile-app/src/contact-book.ts).
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { labelFor, storedSentBook, type Contact, type ContactBook, type KeyValueStorage, type SentBook } from 'tc-client';
+import {
+  groupKey,
+  labelFor,
+  storedGroupBook,
+  storedInvitationBook,
+  storedProposalBook,
+  storedSentBook,
+  type Contact,
+  type ContactBook,
+  type GroupBook,
+  type InvitationBook,
+  type KeyValueStorage,
+  type ProposalBook,
+  type SentBook,
+} from 'tc-client';
 import type { Identity } from 'tc-crypto';
 import { InitialsSchema, type Initials } from 'tc-protocol';
 
@@ -69,6 +86,44 @@ export class Profiles {
   remove(name: string): void {
     rmSync(this.path(name), { force: true });
     rmSync(this.sentPath(name), { force: true });
+    rmSync(this.groupsPath(name), { force: true });
+    rmSync(this.invitationsPath(name), { force: true });
+    rmSync(this.membersPath(name), { force: true });
+  }
+
+  invitationsPath(name: string): string {
+    return join(this.dir, `${name}.invitations.json`);
+  }
+
+  membersPath(name: string): string {
+    return join(this.dir, `${name}.members.json`);
+  }
+
+  /**
+   * The group invitations this profile holds, until answered or a day old (D28): kept in
+   * their own file, since the server forgot them when they arrived. Read afresh each time:
+   * `chat`, `join` and `invitations` all use it.
+   */
+  invitationBook(name: string): InvitationBook {
+    return storedInvitationBook(this.fileStorage(this.invitationsPath(name)), groupKey);
+  }
+
+  /** The groups this profile is in: those that were created (D28), for good. Read afresh each time. */
+  groupBook(name: string): GroupBook {
+    return storedGroupBook(this.fileStorage(this.membersPath(name)), groupKey);
+  }
+
+  groupsPath(name: string): string {
+    return join(this.dir, `${name}.groups.json`);
+  }
+
+  /**
+   * The groups this profile proposed, and what their invitees answered (D28), in their own
+   * file: `group-create`, a chat and `groups` all use it, and answers may come a day later.
+   * Read afresh for each operation.
+   */
+  proposalBook(name: string): ProposalBook {
+    return storedProposalBook(this.fileStorage(this.groupsPath(name)));
   }
 
   sentPath(name: string): string {

@@ -7,6 +7,8 @@
 //     over the websocket, like `> delete`. Whatever was never said to be seen, is not;
 //   - with `--with-receipt`, by itself: a message printed is read, a file saved is
 //     downloaded, each said in batches, as they come.
+// A group invitation printed (D28) is the third thing that can be seen: `> seen` says it to
+// its creator — or, with `--with-receipt`, it is said as it is printed.
 // Printing: what the other side said of what this person sent — read, or downloaded —
 // naming what this chat sent, or when it was sent for anything older.
 import { RecentMap, REMEMBERED_IDS, type TcClient } from 'tc-client';
@@ -14,7 +16,7 @@ import type { DeviceId } from 'tc-protocol';
 import { downloadedLines, readLines, type Sent } from './commands';
 import { ReadBatch } from './read-batch';
 
-type Client = Pick<TcClient, 'onRead' | 'onDownloaded' | 'markRead' | 'markDownloaded'>;
+type Client = Pick<TcClient, 'onRead' | 'onDownloaded' | 'markRead' | 'markDownloaded' | 'markInvitationSeen'>;
 
 export interface ChatReceiptsOptions {
   /** `--with-receipt`: say what was printed and saved by itself, without `> seen`. */
@@ -30,11 +32,13 @@ export class ChatReceipts {
   private readonly mine = new RecentMap<Sent>(REMEMBERED_IDS);
   private readonly reads: ReadBatch;
   private readonly downloads: ReadBatch;
+  private readonly invitations: ReadBatch;
   private readonly automatic: boolean;
   private readonly now: () => Date;
   // Without --with-receipt: what was printed, and saved, and not yet said to be seen.
   private readonly unseen: Pending = new Map();
   private readonly unsaid: Pending = new Map();
+  private readonly unseenInvitations: Pending = new Map();
 
   /** Register before connecting: receipts waiting on the server come with the fetch. */
   constructor(
@@ -48,6 +52,7 @@ export class ChatReceipts {
     // someone no longer a contact, say, which is not news to print (D21).
     this.reads = new ReadBatch((from, ids) => client.markRead(from, ids));
     this.downloads = new ReadBatch((from, ids) => client.markDownloaded(from, ids));
+    this.invitations = new ReadBatch((from, ids) => client.markInvitationSeen(from, ids));
     client.onRead((receipt) => {
       const messages = receipt.messages.map(({ id, sentAt }) => ({ sent: this.mine.get(id), sentAt }));
       for (const line of readLines({ name: receipt.name, messages }, this.now())) this.print(line);
@@ -75,15 +80,23 @@ export class ChatReceipts {
     else add(this.unsaid, message);
   }
 
+  /** A group invitation, message `id` from its creator `from`, was printed: seen now, or at `> seen`. */
+  invitationPrinted(invitation: { from: DeviceId; id: string }): void {
+    if (this.automatic) this.invitations.add(invitation.from, invitation.id);
+    else add(this.unseenInvitations, invitation);
+  }
+
   /**
    * `> seen`: tells each sender, now, that what was printed was read and what was saved
-   * was downloaded — everything since the last time, once. Resolves how many of each were
-   * said; a receipt that could not go — to someone no longer a contact — is not counted.
+   * was downloaded, and each creator that its invitation was seen — everything since the
+   * last time, once. Resolves how many of each were said; a receipt that could not go — to
+   * someone no longer a contact — is not counted.
    */
-  async seen(): Promise<{ messages: number; files: number }> {
+  async seen(): Promise<{ messages: number; files: number; invitations: number }> {
     const messages = await this.say(this.unseen, (from, ids) => this.client.markRead(from, ids));
     const files = await this.say(this.unsaid, (from, ids) => this.client.markDownloaded(from, ids));
-    return { messages, files };
+    const invitations = await this.say(this.unseenInvitations, (from, ids) => this.client.markInvitationSeen(from, ids));
+    return { messages, files, invitations };
   }
 
   /**
@@ -91,7 +104,7 @@ export class ChatReceipts {
    * is answered. Without it, what was never said to be seen stays unsaid.
    */
   async flush(): Promise<void> {
-    await Promise.all([this.reads.flush(), this.downloads.flush()]);
+    await Promise.all([this.reads.flush(), this.downloads.flush(), this.invitations.flush()]);
   }
 
   private async say(pending: Pending, mark: (from: DeviceId, ids: string[]) => Promise<void>): Promise<number> {

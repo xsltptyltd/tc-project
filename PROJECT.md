@@ -39,6 +39,11 @@ deployed. See `design/ROADMAP.md`.
   it is to be kept until collected, not what it says (D26).
 - **Names.** A contact appears under their initials (`PC`, or `PC2` if you already have a
   `PC`). You can give them an alias on your phone; the server never sees either.
+- **Groups (created, not yet written to).** A group is three people or more who have all met each
+  other, named by their initials — `AZ - BB - CD`. Each is invited, joins or declines; it exists when
+  everyone has joined. It exists only on its
+  members' phones: the server is told nothing, and carries each message as one more
+  one-to-one message. Each person's phone checks that they know everyone in it, and tells the creator's if not (D28).
 - **What the server does know:** your initials, which devices are contacts, and when messages
   pass. Content is private; this metadata is not.
 
@@ -73,6 +78,7 @@ npm run cli -- ...   # command-line client, see cli/README.md
 npm run simulate-contact-list    # twenty people meet at random, to have contact lists to look at
 npm run simulate-file-exchange   # five people, one offline, send each other encrypted files
 npm run simulate-receipts        # read receipts, the awkward cases on purpose, each message checked
+npm run simulate-groups          # ten people propose, join and decline groups, the awkward cases on purpose; leaves a world to open
 npm run app          # the phone app; needs its own install first, see mobile-app/README.md
 ```
 
@@ -92,5 +98,5 @@ npm run app          # the phone app; needs its own install first, see mobile-ap
 
 ## Later
 
-Encrypted media (uploaded straight to S3, never through the websocket) and groups (one
-encrypted copy per member).
+Encrypted media (uploaded straight to S3, never through the websocket); groups are begun
+(D28) — one encrypted copy per member.
