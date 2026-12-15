@@ -185,3 +185,56 @@ describe('what a device sent, kept where another process writes too', () => {
     expect(await first.take(bob, ['f1'])).toEqual([]); // why the CLI's is shared
   });
 });
+
+describe('what a device sent, as a group invitation (D28)', () => {
+  const group = 'G'.repeat(22);
+  const invitation = (id: string, to = bob): SentRecord => ({ id, to, sentAt: 1_800_000_000, groupId: group });
+
+  it('is given back once as seen, then forgotten — the third kind of receipt', async () => {
+    const book = storedSentBook(memoryStorage());
+    await book.put(invitation('m1'));
+    expect(await book.take(bob, ['m1'], 'invitation_seen')).toEqual([invitation('m1')]);
+    expect(await book.take(bob, ['m1'], 'invitation_seen')).toEqual([]);
+  });
+
+  it('is never awaited as read, nor as a file downloaded: one kind does not count for another', async () => {
+    const book = storedSentBook(memoryStorage());
+    await book.put(invitation('m1'));
+    expect(await book.take(bob, ['m1'], 'read')).toEqual([]);
+    expect(await book.take(bob, ['m1'], 'downloaded')).toEqual([]);
+    expect(await book.take(bob, ['m1'], 'invitation_seen')).toHaveLength(1);
+  });
+
+  it('is not awaited as seen for an ordinary message, or one with a file', async () => {
+    const book = storedSentBook(memoryStorage());
+    await book.put(sent('m1'));
+    await book.put({ ...sent('m2'), fileId: 'F'.repeat(43) });
+    expect(await book.take(bob, ['m1', 'm2'], 'invitation_seen')).toEqual([]);
+    expect((await book.take(bob, ['m1', 'm2'], 'read')).map((r) => r.id)).toEqual(['m1', 'm2']);
+  });
+
+  it('is given back only to the one it was sent to', async () => {
+    const book = storedSentBook(memoryStorage());
+    await book.put(invitation('m1', bob));
+    expect(await book.take(carol, ['m1'], 'invitation_seen')).toEqual([]);
+    expect(await book.take(bob, ['m1'], 'invitation_seen')).toEqual([invitation('m1', bob)]);
+  });
+
+  it('is forgotten with a contact that ended, and takes no room once seen', async () => {
+    const storage = memoryStorage();
+    const book = storedSentBook(storage);
+    await book.put(invitation('m1', bob));
+    await book.put(invitation('m2', carol));
+    await book.forget(bob);
+    expect(await book.take(bob, ['m1'], 'invitation_seen')).toEqual([]);
+    expect(await book.take(carol, ['m2'], 'invitation_seen')).toHaveLength(1);
+    expect(JSON.parse(storage.values.get('tc.sent.page.0')!).filter(Boolean)).toEqual([]);
+  });
+
+  it('keeps each stored value under 2 kB with a group id at the longest ids', async () => {
+    const storage = memoryStorage();
+    const book = storedSentBook(storage);
+    for (let i = 0; i < SENT_PAGE_RECORDS; i++) await book.put({ ...invitation('x'.repeat(64) + i), to: bob });
+    for (const value of storage.values.values()) expect(value.length).toBeLessThan(2000);
+  });
+});

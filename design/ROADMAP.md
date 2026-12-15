@@ -32,6 +32,12 @@ In rough order. Each line is a goal, not a specification.
 - Download links few and short: 3 for a receiver and a file, 30 seconds each (D27)
 - Files in the app: choose and send one, receive, show pictures, open; and the app run
   as a web page for development without a phone (`npm run app -- --web`)
+- Group chat, up to its creation: the CLI proposes a group and invites people; each invitee's
+  device checks that it has met everyone and, if not, tells the creator by itself; the
+  invitation seen, as a third kind of receipt; each person joins or declines; all or nothing —
+  created when everyone has joined, cancelled for everyone else when one cannot or will not —
+  and each device keeps its invitations, and the groups it is in; removing a contact in a group:
+  the one who removes leaves, unless they made it; the backend is told nothing (D28)
 - Read receipts, from the reader's device, encrypted; read on print in the terminal,
   once on screen on the phone; kept until the sender collects them, however long;
   believed only for ids the sender recorded sending to that reader, each once (D26)
@@ -75,6 +81,8 @@ secure storage (D20).
 
 - Media: taking back a file not yet received; files larger than memory on the phone;
   a quota per device (D27); resumable uploads of large files, by multipart (D22–D25)
-- Group chat
+- Group chat, the rest (D28): messages to a group, one encrypted copy each, and something each
+  member can check that the group is one (the creator may send different lists); what a group
+  does when the backend lacks a contact; a smaller group instead of all or nothing; leaving, adding; the app (which listens for none of this yet)
 - iOS
 - Recovery with the secret key

@@ -362,4 +362,3 @@ describe('what cli prints when the people in a group change (D28)', () => {
     expect(removalLines('CD', { left: [], removed: [] })).toEqual([]);
   });
 });
-

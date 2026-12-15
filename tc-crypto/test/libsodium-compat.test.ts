@@ -10,12 +10,14 @@ import {
   encryptFile,
   encryptFor,
   generateIdentity,
+  groupMemberTag,
   init,
   invitationKey,
   invitationMac,
   invitationMacString,
   invitationTokenId,
   newFileKey,
+  newGroupId,
   newInvitationSecret,
   type Identity,
 } from '../src';
@@ -106,6 +108,15 @@ describe('compatibility with libsodium', () => {
     const input = new Uint8Array([...sodium.from_string('tc-invite-token-v1:'), ...b64(key)]);
     const theirs = sodium.crypto_hash(input).slice(0, 32); // libsodium's crypto_hash is SHA-512
     expect(invitationTokenId(key)).toBe(sodium.to_base64(theirs, variant()));
+  });
+
+  it('derives group member tags as the first 32 bytes of SHA-512', () => {
+    const [creator, member] = [generateIdentity().deviceId, generateIdentity().deviceId];
+    const id = newGroupId();
+    const input = sodium.from_string(`tc-group-member-v1:${creator}:${id}:${member}`);
+    expect(groupMemberTag(creator, id, member)).toBe(
+      sodium.to_base64(sodium.crypto_hash(input).slice(0, 32), variant()),
+    );
   });
 
   it('opens an encrypted file with libsodium alone: secretbox pieces, and a SHA-512 chain for the check (D23)', async () => {

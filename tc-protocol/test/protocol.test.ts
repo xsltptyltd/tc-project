@@ -12,6 +12,12 @@ import {
   READ_MAX_IDS,
   ReadPayloadSchema,
   DownloadedPayloadSchema,
+  GROUP_MAX_MEMBERS,
+  GROUP_MIN_MEMBERS,
+  GroupAnswerPayloadSchema,
+  GroupInvitePayloadSchema,
+  GroupResultPayloadSchema,
+  GroupSeenPayloadSchema,
   formatAuthToken,
   InitialsSchema,
   MESSAGE_TTL_SECONDS,
@@ -289,5 +295,140 @@ describe('a file receipt, inside its encryption (D26)', () => {
     ['too many ids', { ids: Array.from({ length: READ_MAX_IDS + 1 }, (_, i) => `m${i}`) }],
   ])('refuses one with %s', (_label, change) => {
     expect(PayloadSchema.safeParse({ v: 1, type: 'downloaded', ...change }).success).toBe(false);
+  });
+});
+
+describe('GroupInvitePayloadSchema (D28)', () => {
+  const tag = (n: number) => `${String(n).padStart(2, '0')}`.repeat(1).padEnd(43, 'x');
+  const invite = { v: 1, type: 'group_invite', id: 'g'.repeat(22), members: [tag(1), tag(2), tag(3)] };
+
+  it('accepts an invitation, as a payload', () => {
+    expect(GroupInvitePayloadSchema.parse(invite)).toEqual(invite);
+    expect(PayloadSchema.parse(invite)).toEqual(invite);
+  });
+
+  it('needs the creator and two invitees at least, each once, and no more than the most', () => {
+    expect(GROUP_MIN_MEMBERS).toBe(3);
+    expect(GroupInvitePayloadSchema.safeParse({ ...invite, members: [tag(1)] }).success).toBe(false);
+    expect(GroupInvitePayloadSchema.safeParse({ ...invite, members: [tag(1), tag(2)] }).success).toBe(false);
+    expect(GroupInvitePayloadSchema.safeParse({ ...invite, members: [tag(1), tag(2), tag(2)] }).success).toBe(false);
+    const most = Array.from({ length: GROUP_MAX_MEMBERS }, (_, i) => tag(i));
+    expect(GroupInvitePayloadSchema.safeParse({ ...invite, members: most }).success).toBe(true);
+    expect(GroupInvitePayloadSchema.safeParse({ ...invite, members: [...most, tag(99)] }).success).toBe(false);
+  });
+
+  it('takes members as tags, never as anything else', () => {
+    expect(GroupInvitePayloadSchema.safeParse({ ...invite, members: [tag(1), tag(2), 'not a tag'] }).success).toBe(false);
+    expect(GroupInvitePayloadSchema.safeParse({ ...invite, members: [tag(1), tag(2), 'x'.repeat(44)] }).success).toBe(false);
+  });
+
+  it('has no name: each device makes one of the members\' names', () => {
+    expect(Object.keys(GroupInvitePayloadSchema.parse({ ...invite, name: 'Tennis' })).sort()).toEqual([
+      'id',
+      'members',
+      'type',
+      'v',
+    ]);
+  });
+
+  it('takes a group id of the right shape', () => {
+    expect(GroupInvitePayloadSchema.safeParse({ ...invite, id: 'short' }).success).toBe(false);
+  });
+
+  it('is not a message: it carries no text', () => {
+    expect(MessagePayloadSchema.safeParse(invite).success).toBe(false);
+  });
+
+  it('fits in one message at the largest size', () => {
+    const most = Array.from({ length: GROUP_MAX_MEMBERS }, (_, i) => tag(i));
+    const json = JSON.stringify({ ...invite, members: most });
+    // base64url of the JSON, plus the nonce and the box's tag
+    expect(Math.ceil(((json.length + 16 + 24) * 4) / 3)).toBeLessThan(MAX_CIPHERTEXT_LENGTH);
+  });
+});
+
+describe('GroupAnswerPayloadSchema (D28)', () => {
+  const answer = { v: 1, type: 'group_answer', id: 'g'.repeat(22), answer: 'cannot_join' };
+
+  it('accepts "cannot join" for a group, as a payload', () => {
+    expect(GroupAnswerPayloadSchema.parse(answer)).toEqual(answer);
+    expect(PayloadSchema.parse(answer)).toEqual(answer);
+  });
+
+  it('says nothing more: not who, not why — and nothing else is an answer', () => {
+    for (const one of ['cannot_join', 'join', 'decline']) {
+      expect(GroupAnswerPayloadSchema.safeParse({ ...answer, answer: one }).success).toBe(true);
+    }
+    expect(GroupAnswerPayloadSchema.safeParse({ ...answer, answer: 'maybe' }).success).toBe(false);
+    expect(GroupAnswerPayloadSchema.safeParse({ ...answer, answer: 'created' }).success).toBe(false);
+    expect(GroupAnswerPayloadSchema.safeParse({ ...answer, id: 'short' }).success).toBe(false);
+    expect(GroupAnswerPayloadSchema.safeParse({ ...answer, id: undefined }).success).toBe(false);
+    expect(Object.keys(GroupAnswerPayloadSchema.parse({ ...answer, members: ['x'], reason: 'y' })).sort()).toEqual([
+      'answer',
+      'id',
+      'type',
+      'v',
+    ]);
+  });
+
+  it('is not a message, nor an invitation', () => {
+    expect(MessagePayloadSchema.safeParse(answer).success).toBe(false);
+    expect(GroupInvitePayloadSchema.safeParse(answer).success).toBe(false);
+  });
+});
+
+describe('GroupSeenPayloadSchema (D28)', () => {
+  const seen = { v: 1, type: 'group_seen', ids: ['m1', 'm2'] };
+
+  it('names the messages that carried the invitations, as a payload', () => {
+    expect(GroupSeenPayloadSchema.parse(seen)).toEqual(seen);
+    expect(PayloadSchema.parse(seen)).toEqual(seen);
+  });
+
+  it('takes 1 to READ_MAX_IDS ids, each once', () => {
+    expect(GroupSeenPayloadSchema.safeParse({ ...seen, ids: [] }).success).toBe(false);
+    expect(GroupSeenPayloadSchema.safeParse({ ...seen, ids: ['m1', 'm1'] }).success).toBe(false);
+    const most = Array.from({ length: READ_MAX_IDS }, (_, i) => `m${i}`);
+    expect(GroupSeenPayloadSchema.safeParse({ ...seen, ids: most }).success).toBe(true);
+    expect(GroupSeenPayloadSchema.safeParse({ ...seen, ids: [...most, 'more'] }).success).toBe(false);
+  });
+
+  it('is not a read receipt, nor a file receipt, nor an answer', () => {
+    expect(ReadPayloadSchema.safeParse(seen).success).toBe(false);
+    expect(DownloadedPayloadSchema.safeParse(seen).success).toBe(false);
+    expect(GroupAnswerPayloadSchema.safeParse(seen).success).toBe(false);
+    expect(GroupSeenPayloadSchema.safeParse({ ...seen, type: 'read' }).success).toBe(false);
+  });
+});
+
+describe('GroupResultPayloadSchema (D28)', () => {
+  const tag = (n: number) => `${String(n).padStart(2, '0')}`.padEnd(43, 'x');
+  const id = 'g'.repeat(22);
+  const created = { v: 1, type: 'group_result', id, result: 'created', members: [tag(1), tag(2), tag(3)] };
+  const cancelled = { v: 1, type: 'group_result', id, result: 'cancelled' };
+
+  it('says a group is created, with the list it was made of — or that it cannot be', () => {
+    expect(GroupResultPayloadSchema.parse(created)).toEqual(created);
+    expect(GroupResultPayloadSchema.parse(cancelled)).toEqual(cancelled);
+    expect(PayloadSchema.parse(created)).toEqual(created);
+    expect(PayloadSchema.parse(cancelled)).toEqual(cancelled);
+  });
+
+  it('a created group needs the list, of at least three, by tag; a cancelled one carries none', () => {
+    expect(GroupResultPayloadSchema.safeParse({ ...created, members: undefined }).success).toBe(false);
+    expect(GroupResultPayloadSchema.safeParse({ ...created, members: [tag(1), tag(2)] }).success).toBe(false);
+    expect(GroupResultPayloadSchema.safeParse({ ...created, members: [tag(1), tag(2), 'a device id'] }).success).toBe(false);
+    expect(Object.keys(GroupResultPayloadSchema.parse({ ...cancelled, members: [tag(1)] })).sort()).toEqual(['id', 'result', 'type', 'v']);
+  });
+
+  it('says nothing else: no other result, no bad id', () => {
+    expect(GroupResultPayloadSchema.safeParse({ ...cancelled, result: 'declined' }).success).toBe(false);
+    expect(GroupResultPayloadSchema.safeParse({ ...cancelled, id: 'short' }).success).toBe(false);
+  });
+
+  it('is not an answer, nor an invitation, nor a message', () => {
+    expect(GroupAnswerPayloadSchema.safeParse(cancelled).success).toBe(false);
+    expect(GroupInvitePayloadSchema.safeParse(created).success).toBe(false);
+    expect(MessagePayloadSchema.safeParse(created).success).toBe(false);
   });
 });

@@ -1,8 +1,10 @@
 // What this device sent, and to whom (design/DECISIONS.md D26): for each message id, the
 // contact it was sent to, and when — and the file it carried, if any. A receipt is
 // believed only for an id recorded here as sent to the very contact the receipt comes
-// from — and each kind only once: a message is read once, its file downloaded once; the
-// record goes when everything it waited for has come. So nobody can mark read a message
+// from — and each kind only once: a message is read once, its file downloaded once, a group
+// invitation seen once (D28); the record goes when everything it waited for has come. A
+// message is one thing: an invitation is awaited as seen and never as read, and a receipt
+// of one kind counts for nothing against a message that awaits another. So nobody can mark read a message
 // sent to someone else, or one never sent, or say they have a file that was not sent to
 // them, or anything twice.
 //
@@ -15,7 +17,7 @@
 // tests — whose values are small (about 2 kB on the phone) and slow to write. So the
 // records are a ring of pages of a few records each: sending one writes one page and a
 // counter, whatever the capacity.
-import type { DeviceId } from 'tc-protocol';
+import type { DeviceId, GroupId } from 'tc-protocol';
 import type { KeyValueStorage } from './stored-book';
 
 export interface SentRecord {
@@ -26,10 +28,18 @@ export interface SentRecord {
   sentAt: number;
   /** the file the message carried (D24) — its id only, a random one */
   fileId?: string;
+  /**
+   * The group the message invited `to` into (D28) — its id only, a random one. Such a
+   * message is awaited as seen (`invitation_seen`), and never as read.
+   */
+  groupId?: GroupId;
 }
 
-/** What a receipt says of a message: that it was read, or that its file was downloaded. */
-export type ReceiptKind = 'read' | 'downloaded';
+/**
+ * What a receipt says of a message: that it was read, that its file was downloaded, or that
+ * the invitation it carried was seen.
+ */
+export type ReceiptKind = 'read' | 'downloaded' | 'invitation_seen';
 
 export interface SentBook {
   /** Records a message sent. Past the capacity, the oldest records are forgotten. */
@@ -59,12 +69,19 @@ interface Head {
 interface Stored extends SentRecord {
   read?: true;
   downloaded?: true;
+  invitation_seen?: true;
 }
 type Page = Array<Stored | null>;
 
 /** Whether a receipt of this kind is still awaited for this record. */
-const awaits = (record: Stored, kind: ReceiptKind) =>
-  kind === 'read' ? !record.read : record.fileId !== undefined && !record.downloaded;
+const awaits = (record: Stored, kind: ReceiptKind) => {
+  if (kind === 'invitation_seen') return record.groupId !== undefined && !record.invitation_seen;
+  // An invitation is seen, not read: a read receipt naming it counts for nothing (D28).
+  if (kind === 'read') return record.groupId === undefined && !record.read;
+  return record.fileId !== undefined && !record.downloaded;
+};
+const stillAwaited = (record: Stored) =>
+  awaits(record, 'read') || awaits(record, 'downloaded') || awaits(record, 'invitation_seen');
 
 /**
  * A SentBook in `storage`, under keys starting with `prefix`. Holds between `capacity`
@@ -148,6 +165,7 @@ export function storedSentBook(
           to: record.to,
           sentAt: record.sentAt,
           ...(record.fileId !== undefined && { fileId: record.fileId }),
+          ...(record.groupId !== undefined && { groupId: record.groupId }),
         };
         pages[at] = page;
         await storage.set(pageKey(at), JSON.stringify(page));
@@ -164,13 +182,19 @@ export function storedSentBook(
           (record) => {
             const after: Stored = { ...record, [kind]: true };
             // Kept only while something is still awaited: the file, after the reading.
-            return awaits(after, 'read') || awaits(after, 'downloaded') ? after : null;
+            return stillAwaited(after) ? after : null;
           },
         );
         const order = new Map(ids.map((id, at) => [id, at]));
         return taken
           .sort((a, b) => order.get(a.id)! - order.get(b.id)!)
-          .map(({ id, to: receiver, sentAt, fileId }) => ({ id, to: receiver, sentAt, ...(fileId !== undefined && { fileId }) }));
+          .map(({ id, to: receiver, sentAt, fileId, groupId }) => ({
+            id,
+            to: receiver,
+            sentAt,
+            ...(fileId !== undefined && { fileId }),
+            ...(groupId !== undefined && { groupId }),
+          }));
       }),
     forget: (to) =>
       inTurn(async () => {

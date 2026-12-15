@@ -341,4 +341,3 @@ export function removalLines(
     ...removal.removed.map((g) => `${contact} is out of the group "${g.name}": you made it, so you stay`),
   ];
 }
-

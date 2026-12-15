@@ -1119,3 +1119,285 @@ ours, which D22 avoids.
 
 ## D28 — A group exists only on its members' devices; each device checks it, and the creator is told
 
+A group is people who have all met each other: every member is a contact of every other
+(D1, D5). A message to a group is one ordinary message per member, encrypted for each (D2),
+so the backend is the same gateway as ever: **no group frame, no group record, no new
+route (D7), nothing in the table (D16).** The backend never learns that a group exists,
+who is in it, or what it is called.
+
+**The question: can this group be created?** It depends on who has met whom — and the
+creator, who only knows its own contacts, cannot see whether B has met C. Ways to find out:
+
+- *Ask the backend.* It holds contacts (D5, D19), but is the wrong place. (1) It may not
+  have them: it can lose its data (D21), and contacts may one day not be kept there at
+  all. (2) It is not trusted with this: each device trusts only the keys met in person,
+  its own book (D20); an answer from the backend can only be believed for something the
+  device can check itself. (3) The backend would learn a group's members, which it knows
+  nowhere else.
+- **Chosen: every device checks its own book, and says so to the creator.**
+  - **The creator** invites only its own contacts (`NotAContact` otherwise, before anything
+    is sent, D20). That is all it can check.
+  - **Each invitee** checks that it has met everyone else in the group, and that its own
+    tag and the creator's are in the list. Only it can.
+  - **An invitee that has not met everyone tells the creator, by itself** (a
+    `group_answer`, below). Not the person's choice: it is a fact about the group, and the
+    creator must not be left in the dark about the group it made.
+
+The backend's existing check on `send` (D19) stays as a second one — a group message to
+someone who is not a contact is refused like any other. It is not relied on: it may know
+less, or more, than the device.
+
+**What the invitation holds, and does not.** An invitation (`GroupInvitePayloadSchema`,
+`tc-protocol`) is an ordinary encrypted message: `{ v: 1, type: 'group_invite', id,
+members }`. `id` is chosen by the creator's device (16 random bytes), not the backend: a
+group is named by its creator and this id together. `members` is everyone — creator and
+invitee included — **by tag, never by device id**: `groupMemberTag(creator, id, member)`,
+a hash (`tc-crypto`). A device finds the members it knows by computing their tags — and
+cannot read the others, only count them. So an invitation introduces nobody to anybody:
+a device id is a key exchanged in person (D3), and B is not handed C's because both are
+A's contacts. The result on a device is `GroupInvitation` (`tc-client`): creator, name,
+its name (below), the members it knows, how many it does not (`strangers`), whether it is in the list
+(`listed`), and `joinable` — in the list, the creator in it, no stranger.
+
+**The answers** (`GroupAnswerPayloadSchema`): `{ v: 1, type: 'group_answer', id, answer }`, encrypted
+by the invitee for the creator alone, in an ordinary `send` — not `lasting`, so it expires with
+the invitation and asks nothing special of the backend (D26). Three values:
+- `cannot_join`, **by the device itself**: the invitee is `listed` and has not met `strangers > 0`
+  of the others. It names nobody: not who, nor how many. A fact, not a choice. An invitation that
+  does not list the invitee is nobody's business and gets no answer. The invitation is
+  acknowledged once this answer is on its way (D9): if the connection fails first, it comes again
+  and is answered again; if the backend refuses it (`not_a_contact`) there is nothing to retry.
+  `TcClient.close()` waits for answers on their way.
+- `join`, **by the person** (`cli join`, `TcClient.join`): yes. Only to an invitation the device
+  holds, still waiting for an answer — not answered, not over, not a day old — from a creator
+  that is still a contact, and that the device can still join: it has met everyone in it *as its
+  contacts are now*. Otherwise `GroupRefused` and nothing is sent.
+- `decline`, **by the person** (`cli decline`): no. A choice, told to the creator as one — not as
+  "cannot join", which is a fact. All or nothing: the group then cannot be created. A person can
+  decline a group they could not have joined.
+
+One answer, once: it is **claimed before it is sent** — the invitation moves from `invited` to
+`joined` or `declined` — and given back if it could not be sent (not connected), so two at once
+cannot both go, and the first stands; the creator too counts only the first answer from each
+invitee (below).
+
+**The creator's side: a pending state, then an ending** (`ProposalBook`,
+`tc-client/src/proposals.ts`). An answer is not instant: an invitee may be offline for a day. So
+`createGroup` records the proposal first — id, time, who was invited — and it is **pending**.
+All or nothing:
+- **created**: every invitee has joined. Final. The creator writes the group in its own
+  `GroupBook`, and tells each invitee (below).
+- **cannot be created**: one cannot join, or declines, or *cannot be asked* — the backend
+  refused the invitation (`not_a_contact`, D19), or a failure stopped it being tried — or stops
+  being a contact (D21). Final, even if that person goes, and whoever else answers. (Until now
+  the backend's refusal left the group pending for ever; it is the group that cannot be made,
+  since that person will never be asked. The creator sees `unsent`, and those already asked are
+  told at once.)
+- **expired**: a day with neither; the invitations are gone from the backend.
+- An answer is believed **only for a proposal recorded here, from someone invited to it, once —
+  the first from each, of any of the three** — the rule read receipts follow (D26). A `join` is
+  ignored once the group cannot be created, or a day has passed; anything is ignored once it is
+  created. `cannot_join` and `decline` are recorded whoever else has said so: the creator learns
+  who. Unbelieved answers are acknowledged and ignored; one that asks to last is too.
+- Kept like the `SentBook`, in small values (`record-store.ts`): ids, time, device ids, and what
+  each invitee did — the last 40 proposals, for two days: a day for the invitation to be
+  delivered, a day for the answer to come back. Read afresh for each operation, so a command and
+  a chat side by side on one profile see each other's writes.
+- `onGroupStatus` tells an app each answer as it is believed — the group as it stands, who said
+  it, and what (`cannot_join`, `declined`, `joined`, `seen`, and `created` after the last join);
+  a client without one leaves answers on the backend, like receipts. `groups()` lists the
+  proposals with their state.
+
+**How a group ends: the creator says so to each member** (`GroupResultPayloadSchema`, `{ v: 1,
+type: 'group_result', id, result }`, encrypted for each, an ordinary `send`, not `lasting`):
+- `created`, with **the list the group was made of** — the same tags as the invitation. A member
+  compares it with the invitation it joined, tag by tag, in order, and ignores the message if
+  they differ.
+- `cancelled`, to every invitee who does not know already — not to those who said they cannot
+  join, declined, or were never asked — so that **those who joined are not left waiting**.
+Sent by the creator's device when an answer, or the end of a contact, settles the group — a
+moment later, so that answers that came together are all in, and nobody is told what they are
+about to say themselves — and again at the next connection for those not yet told
+(`settleGroups()`): each invitee is told once, the backend taking the message being what is
+recorded (`told`). Never from inside the handling of an event, whose own replies that queue has to
+handle.
+- **A member believes it only from the creator of an invitation it holds, once.** `created` only
+  if it joined, and only with that list; `cancelled` whatever it was waiting for. From anyone
+  else, for a group it was not invited to, asked to last, or for one it did not join — ignored,
+  and acknowledged (tests in `group-join.test.ts`).
+- If `created` finds someone this device met is no longer a contact, the device is not in the
+  group it was told of, and ignores it: the open problem of a contact removed in a group, below.
+
+**What each side learns.**
+- The backend: a message was sent. The same envelope as any other, as many as invitees;
+  an invitation or an answer cannot be told from a message, by size, shape or route (tested).
+- **The creator learns that an invitee has not met everyone else — decided, knowingly.**
+  It is told which invitees said so. With two invitees, "cannot be created" says exactly
+  that B and C have not met; a creator could so ask about any two of its own contacts, and
+  map who knows whom among them — something neither told it. We accept this: it is about
+  people who are the creator's own contacts, the group could not be made otherwise, and
+  the creator being told why is better than the creator guessing. What stays private: who
+  the invitee has not met, and how many. It is not deniable any more: "cannot join" is
+  a fact and not a choice, which is why declining (a choice) is a different answer.
+- An invitee that cannot join: how many people it has not met, and who it has; and that the
+  creator is being told so — the CLI says it. Not their device ids, not anything else.
+
+**Like a message, in every way that matters.** Invitations are sent with `send`, not
+`lasting`: they wait at most 24 hours (D8) and a proposal nobody answered is gone.
+Acknowledged once handed to the app (D9); left on the backend if no one is listening
+(`onGroupInvite`), so the phone app — which does not listen yet — does not consume them.
+Shown only from a contact (D20). Recorded in the `SentBook` as an invitation, for the
+receipt below — and so, unlike a message, awaited as *seen* and never as *read*. An older
+client cannot read one: it neither shows nor acknowledges it, and it waits (D26).
+
+**The invitation seen: a third kind of receipt.** Acknowledging (D9) says the device has it
+and lets the backend forget it; it does not say a person saw it. For an invitation the
+creator needs the second: a group waits on people. So the invitee's device sends a receipt
+when the person says they saw it (`markInvitationSeen`): `{ v: 1, type: 'group_seen', ids
+}` (`GroupSeenPayloadSchema`), encrypted for the creator alone, in an ordinary `send`.
+- **The rules are D26's, by message — never by group.** Each invitation is a message with
+  an id of its own, so the receipt names those ids. The creator's `SentBook` records each
+  invitation as sent — id, invitee, time, the group's id — and believes a `group_seen` only
+  for an id recorded as an invitation sent to that very sender, once. A read or file receipt
+  naming an invitation counts for nothing, and a `group_seen` naming a message that was not
+  an invitation, or one sent to someone else, likewise (tests in `group.test.ts`,
+  `sent-book.test.ts`). The record goes with the contact (D21). What the creator does with
+  it: marks that invitee *seen* in the proposal (`ProposalBook.markSeen`), which settles
+  nothing — the group stays pending — and tells the listeners (`onGroupStatus`, `seen`).
+- **When is the person's to say**, as for read receipts: the terminal at `> seen` — or as
+  printed, with `--with-receipt` — the phone once the invitation is on screen. Never when it
+  merely arrives. It is independent of the automatic `cannot_join` above: that is the
+  device's own finding, this is the person's.
+- **Not `lasting`, unlike read and file receipts.** `lasting` is a flag on the `send`
+  frame that tells the backend to keep that message without its 24 hours, until the
+  receiver acknowledges it (D8, D26); read receipts use it so that a sender who was away
+  for a week still hears. An invitation lives a day, so a receipt that outlived it would be
+  of no use; leaving it out also spares the backend one more kind of message that waits for
+  ever, and one more thing it can guess ("probably a receipt").
+- **Revealing activity needs a decision (D14): decided.** The creator learns that the
+  invitee's person looked at the invitation, and roughly when. Same as read receipts, with
+  the same limit: only when the person says so. A setting to turn receipts off is still open
+  (D26) and will cover this one too.
+
+**Size.** **At least 3 people**, the creator and two invitees (`GROUP_MIN_MEMBERS`): with
+one invitee it is a conversation. `createGroup` refuses fewer before anything is sent
+(`GroupRefused`), and the protocol does not take an invitation that lists fewer. **At most
+51**, the creator included (`GROUP_MAX_MEMBERS`), so that a file for the whole group —
+everyone but its sender — always fits one upload (`FILE_MAX_RECEIVERS`, D24).
+
+**The name of a group: everyone's initials, or nickname, joined by " - ".** Nobody chooses
+one, and the protocol carries none: a group called `AZ - BB - CD` is named by its members,
+on each device, from that device's own names for people (D13) — the nickname it gave a
+person if any, their label otherwise (`BB2` for a second `BB`), and its own person's
+initials for itself (`setOwnInitials`; "You" until set). Listed in the creator's order: the
+creator, then the invitees as it gave them, so the same group reads in the same order
+everywhere but may be spelled differently, as one person is: Alice's `AZ - Bobby - CD` is
+Bob's `Coach - BB - CD`. (`groupNameOf`, `tc-client`.)
+- **A member this device has not met is `?`**, in their place: `AZ - BB - ?`. An invitee
+  that cannot join sees exactly how much of the group it knows, and nothing
+  more of the rest — no device id, no initials, not even a name in the list.
+- **It follows the names.** Give a member a nickname and the group's name changes on this
+  device; a member who stops being a contact leaves it, and the proposal (D21). A group's
+  name is never stored — a proposal holds device ids only.
+- **It is long with many members, and that is accepted** for now: at 51 people of two
+  letters it is about 250 characters. What the app shows of a long one is for the app to decide.
+
+**All or nothing is a choice for now, and probably the worst experience.** One person
+who has not met another blocks everybody; the invitees who could join are not told the
+group failed — their invitation just expires — and the creator has to start again without
+someone. To come back to: letting those who can join form a smaller group, telling the
+others that it failed (a cancellation the invitee can act on, or an `unsend` of what is
+undelivered), and helping the creator see whom to leave out.
+
+**What an invitee's device keeps** (`InvitationBook`, `tc-client/src/invitation-book.ts`; once
+decided, now built). The app's screen does not fade an invitation as it does a message (D9): it
+stays until the person answers it or it is a day old. But the backend forgets it on
+acknowledgement, so the device **keeps the invitations it holds** — creator, group id, the
+message that carried it, when it came, the list of tags, and where it stands — in its own storage.
+A conscious exception to "only in memory" (D9): a request for an answer, not something said; no
+message text. Not what it says: the name and whether it can be joined are worked out when asked,
+from the tags and this device's contacts as they are then. Only an invitation that lists this
+device, and that it can join or has found it cannot, is kept — and one group once, whoever sends
+it again. `invited` → `joined` / `declined` (the person) → `created` / `cancelled` (the creator's
+word); or `cannot_join` at once; `expired` once a day has passed without either. Kept for two
+days; a contact that ends takes its invitations with it (D21).
+
+**What a device knows of its groups** (`GroupBook`, `group-book.ts`): a group that was *created*
+— for the creator when the last invitee joined, for a member when it is told so — the invitation
+and the proposal becoming what lasts: the creator, the id, and everyone in it **in the creator's
+order, this device included** (the name needs it), by device id, all people met in person (D20).
+No name, made when shown, from this device's own names for people. Nothing else, and no expiry:
+a group lasts. A contact that ends leaves its list, quietly (D21), and a group whose creator
+goes stays and no longer says who made it; a group left with one other person is gone. Kept in
+small values, read afresh. `establishedGroups()` lists them; `cli groups` prints them.
+
+**A contact ends, in a group that exists: the one who removes leaves — unless they made it** (D21).
+Whichever of two members removes the other:
+- a member who did **not** make the group **leaves it**: out of its book, as the other is
+  from the list of every member who is told;
+- the **creator stays**, and the contact it removed is **taken out**.
+The others are told, each, by the device that did it — `removeContact` sends, before it returns,
+a `group_exit` (`GroupExitPayloadSchema`) to every other member of each group the two shared: no
+`member` — *I leave* — from a member; with `member`, a tag made as an invitation's are, — *I took
+that one out* — from the creator. The one removed is not told: no longer a contact (D21). A member
+who hears believes it only for a group it is in, with the sender in it; and a removal only from
+the group's **creator**; anything else, a tag of no one, the creator "removing" itself, one asked
+to last, is ignored (tests in `group-join.test.ts`). The one taken out finds it from the contact
+ending: if the creator removed it — now, or while it was away — it is out, quietly, with no word
+printed (`onGroupChange` says `taken_out` to an app that listens). A group with one other person
+left is gone; with two, still a group.
+- **What the others learn:** that a member left, or was taken out — so that someone in the group
+  removed a contact, or was removed, without saying which. A member who leaves a group because it
+  removed someone shows it to every co-member. Accepted: the group cannot stay as it is, and
+  those left in it must know who is in it to write to them.
+- The remover's device decides from **the groups as they were before it removed**, so that
+  another process of the same device — a chat open beside `cli remove` — told of the same ending
+  cannot change what it does; each change to the book is idempotent.
+- **Not reliable yet:** a notice that could not be sent (not connected) is not sent later; the
+  others keep the member in their list until they learn otherwise. Retrying, as a creator does for
+  how a group ended (`settleGroups`), is for later.
+- A contact that ends **before** the group is created still makes it impossible to create it
+  (above), and cancels it for those waiting.
+
+**Not decided, for the next steps:**
+- *One creator, several lists.* A creator that sends each invitee a different list can still
+  make each believe in a different group: the `created` message only proves, to one member, that
+  the list it joined is the one it is told of. Members must be able to compare what they accepted
+  (a hash of the list in every group message) before the group is trusted as one.
+- *A backend that lacks a contact.* A member's message to another is refused by the backend
+  (D19) if it does not have them as contacts, even though both devices do: a group member would
+  silently miss messages. The sender can see `not_a_contact` (its own information); what the
+  group does with it is to decide. The simulation creates such a group on purpose.
+- *A member who leaves while the others are away* does not tell them until they are reached; see above.
+- *A member away for a day after the group is created:* it is told by a message that waits a day
+  like any; later, it is `joined` and then `expired` on that device, and is not in a group the
+  others are in.
+- *All or nothing is the worst experience:* one person who has not met another, or says no, and
+  nothing is made. Letting those who can form a smaller group, and helping the creator see whom
+  to leave out, is for later.
+- Leaving a group; adding members; messages to a group; the app (which listens for none of this).
+
+**Built:** the CLI's `group-create`, `groups`, `invitations`, `join` and `decline`, and the
+invitation, the verdict, `> seen` and how a group ended in `cli chat`; `TcClient.createGroup`,
+`join`, `decline`, `invitations`, `establishedGroups`, `settleGroups`, `onGroupInvite`,
+`onGroupStatus`, `onGroupResult`, `markInvitationSeen` and `groups`; `examineInvitation`; the
+`ProposalBook`, the `InvitationBook` and the `GroupBook`, on one small record store; the third
+`SentBook` kind; the payloads and the tags. Nothing in `ws-backend`. Tests:
+`tc-client/test/group.test.ts`, `group-join.test.ts`, `proposals.test.ts`,
+`invitation-book.test.ts`, and `cli/test/group-command.test.ts` — including a backend that has lost
+every contact, one that believes two people have met when they have not, and answers and results
+that must not be believed.
+
+**Played end to end:** `npm run simulate-groups` — ten people, twenty-three scenes, the happy path
+first and to the end: everyone can join, sees it, joins, and the group is created for each of the
+four, the same four devices. Then a decline, two who have not met, the ones away (an invitee who
+joins when back, a creator who hears the last join late, an app closed before answering), a server
+that lost a contact, a contact removed in a group that exists — the one who removes leaves, unless
+they made it — and answers and results nobody should believe. Each outcome is checked and
+every proposal compared with what it should be; it leaves the profiles — keys, contacts, what was
+sent, the groups proposed, the invitations held, the groups they are in — and two proposals waiting
+on the server, to open as any of the ten and finish by hand (`cli/README.md`). It shows things
+still open: two members of one group read the same on a screen where one of them is the person
+itself and the other shares their initials (`Coach - BB - BB`); a lie in an answer is believed,
+and kills the group for those who joined; and a group of two devices the server does not know are
+contacts is created all the same.

@@ -89,3 +89,26 @@ that does not know about files shows the text and ignores the file. Once the fil
 downloaded, the receiver says so in a receipt of its own (`DownloadedPayloadSchema`,
 `type: 'downloaded'`), naming the message that carried the file to it — never the file's
 id or key, which everyone the file was sent to shares (D26).
+
+**9. A group invitation** is a payload too (`GroupInvitePayloadSchema`, `type:
+'group_invite'`): a group id the creator chose and everyone in the group — the
+creator and the invitee included — **by tag**, a hash of the group and the device id, never
+the device id itself (D28). There is no name: each device names the group of its members'
+names, joined by " - ". A group is 3 people at least, the creator included, and 51 at most. It goes in an ordinary `send`: there is no group frame, and the
+backend cannot tell it from a message. It waits and expires like one, and is never `lasting`.
+Whether the invitee can join is decided on its own device, from its own contacts. An
+invitee that has not met everyone else says so by itself, in a payload of its own
+(`GroupAnswerPayloadSchema`, `type: 'group_answer'`), sent back to the creator like any
+message: `cannot_join` — it names nobody — or, said by the person, `join` or `decline`. The
+creator believes an answer only for a group it proposed, from someone it invited to it, the
+first from each. When everyone has joined the group is created; one who cannot, or declines,
+and it cannot be. The creator says how it ended to each invitee (`GroupResultPayloadSchema`,
+`type: 'group_result'`): `created`, with the list of tags the group was made of, which a member
+compares with the invitation it joined; or `cancelled`, to everyone who does not know already.
+When a member removes a contact they share a group with (D21), **the one who removes leaves — unless
+they made the group, and then the other is taken out**: the device that did it tells each other
+member (`GroupExitPayloadSchema`, `type: 'group_exit'`): no `member` — *I leave*; or `member`, a tag —
+*I took that one out*, believed only from the creator. That the person has seen an invitation is
+said in a third kind of receipt (`GroupSeenPayloadSchema`, `type: 'group_seen'`), naming the
+messages that carried the invitations, believed like a read receipt (D26) — but not
+`lasting`, since an invitation lives a day.

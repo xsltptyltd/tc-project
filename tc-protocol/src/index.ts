@@ -51,6 +51,18 @@ export const FILE_MAX_RECEIVERS = 50;
  * several; this many, at the longest id, stays well under MAX_CIPHERTEXT_LENGTH.
  */
 export const READ_MAX_IDS = 100;
+/**
+ * The most people in one group, the creator included (D28). One more than a file can be
+ * uploaded for (FILE_MAX_RECEIVERS, D24): a file for a whole group is everyone but its
+ * sender, so it always fits one `upload_link`. A group invitation lists everyone, and
+ * stays far under MAX_CIPHERTEXT_LENGTH at this size.
+ */
+export const GROUP_MAX_MEMBERS = FILE_MAX_RECEIVERS + 1;
+/**
+ * The fewest people in a group, the creator included: the creator and two invitees (D28).
+ * With one invitee it would only be a conversation.
+ */
+export const GROUP_MIN_MEMBERS = 3;
 
 const base64url = /^[A-Za-z0-9_-]+$/;
 
@@ -183,11 +195,150 @@ export const DownloadedPayloadSchema = z.object({
 export type DownloadedPayload = z.infer<typeof DownloadedPayloadSchema>;
 
 /**
- * What is inside `ciphertext` once decrypted: a message, a read receipt, or a file
- * receipt. Never seen by the backend. A client written before receipts cannot read a
- * receipt: it neither shows nor acknowledges it, and it waits on the backend (D26).
+ * Names a group: 16 random bytes, base64url, chosen by the creator's device. The backend
+ * has no group, so it chooses nothing and never sees this. Only unique among the groups of
+ * one creator: a group is known by its creator and this id together (D28).
  */
-export const PayloadSchema = z.union([ReadPayloadSchema, DownloadedPayloadSchema, MessagePayloadSchema]);
+export const GroupIdSchema = z.string().regex(/^[A-Za-z0-9_-]{22}$/);
+export type GroupId = z.infer<typeof GroupIdSchema>;
+
+/**
+ * How a group invitation names a member: a hash of the group and the member's device id
+ * (`groupMemberTag`, tc-crypto), 32 bytes, base64url — never the device id itself. Only a
+ * device that already knows that member can tell who it is, so an invitation does not
+ * introduce anyone to anyone (D28).
+ */
+export const GroupMemberTagSchema = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
+
+/**
+ * A group invitation (D28): "I am making a group with these people; will you join?" Sent
+ * by the creator's device to each invitee, encrypted like any message, in an ordinary
+ * `send` — the backend cannot tell it from a message, and has no idea a group exists. It
+ * waits like a message and expires with it (D8). It is recorded as an invitation sent, to
+ * be believed seen (D28), and never as read (D26).
+ *
+ * A group has no name in the protocol: each member's device makes it of the members'
+ * names, as that device calls them (D28).
+ *
+ * `members` is everyone, the creator and the invitee included, by tag, in the order the
+ * creator gave: the creator, then the invitees. The invitee joins
+ * only if it knows everybody — every tag but its own is that of one of its own contacts —
+ * and it alone can tell.
+ */
+export const GroupInvitePayloadSchema = z.object({
+  v: z.literal(1),
+  type: z.literal('group_invite'),
+  id: GroupIdSchema,
+  members: z
+    .array(GroupMemberTagSchema)
+    .min(GROUP_MIN_MEMBERS)
+    .max(GROUP_MAX_MEMBERS)
+    .refine((members) => new Set(members).size === members.length, 'each member once'),
+});
+export type GroupInvitePayload = z.infer<typeof GroupInvitePayloadSchema>;
+
+/**
+ * An invitee's answer to a group invitation (D28), sent by its device to the creator's,
+ * encrypted like any message, in an ordinary `send` — the backend cannot tell it from one.
+ * It names the group by the id the creator chose, and says one of three things:
+ * - `cannot_join`: the invitee has not met everyone else in the group, so the group cannot
+ *   be made of people who have all met each other. Sent automatically, by the device, as
+ *   soon as it has looked at its own contacts; it names nobody, not even who the invitee
+ *   has not met. A fact, not a choice.
+ * - `join`: the person said yes — after it was shown the invitation, on a device that
+ *   could see it could join.
+ * - `decline`: the person said no. A choice, and the creator is told it as one: all or
+ *   nothing, the group then cannot be created.
+ * Not `lasting`: it expires with the invitation (D8). The creator believes an answer only
+ * from a contact it invited to that group, the first from each, once (D28).
+ */
+export const GroupAnswerPayloadSchema = z.object({
+  v: z.literal(1),
+  type: z.literal('group_answer'),
+  id: GroupIdSchema,
+  answer: z.enum(['cannot_join', 'join', 'decline']),
+});
+export type GroupAnswerPayload = z.infer<typeof GroupAnswerPayloadSchema>;
+
+/**
+ * An invitation receipt (D28): "the person has seen these group invitations you sent me" —
+ * the ids of the *messages* that carried them, each its own to this invitee, never the
+ * group's id: it is the third kind of receipt, after read and downloaded (D26), and follows
+ * their rules. Sent by the invitee's device when the person says they saw it, encrypted for
+ * the creator alone in an ordinary `send`. Unlike those two it is not `lasting`: an
+ * invitation lives a day, so a receipt that waits longer is of no use. The creator
+ * believes it only for a message it recorded as an invitation sent to that very invitee,
+ * once.
+ */
+export const GroupSeenPayloadSchema = z.object({
+  v: z.literal(1),
+  type: z.literal('group_seen'),
+  ids: z
+    .array(MessageIdSchema)
+    .min(1)
+    .max(READ_MAX_IDS)
+    .refine((ids) => new Set(ids).size === ids.length, 'each id once'),
+});
+export type GroupSeenPayload = z.infer<typeof GroupSeenPayloadSchema>;
+
+/**
+ * How a group ends for its members, said by its creator's device to each of them (D28):
+ * - `created`: every invitee joined, so the group exists. It carries the list the creator
+ *   made the group of — the same tags as the invitation — which a member compares with the
+ *   invitation it joined, and ignores the message if they differ.
+ * - `cancelled`: the group cannot be created — someone could not join, or declined, or
+ *   could not be asked, or stopped being a contact. Sent to every invitee who does not
+ *   know it already, so that those who joined are not left waiting.
+ * Encrypted for each member alone, in an ordinary `send`, not `lasting`. A member believes
+ * it only from the creator of an invitation it holds, once; `created` only if it joined.
+ */
+export const GroupResultPayloadSchema = z.discriminatedUnion('result', [
+  z.object({
+    v: z.literal(1),
+    type: z.literal('group_result'),
+    id: GroupIdSchema,
+    result: z.literal('created'),
+    members: z.array(GroupMemberTagSchema).min(GROUP_MIN_MEMBERS).max(GROUP_MAX_MEMBERS),
+  }),
+  z.object({ v: z.literal(1), type: z.literal('group_result'), id: GroupIdSchema, result: z.literal('cancelled') }),
+]);
+export type GroupResultPayload = z.infer<typeof GroupResultPayloadSchema>;
+
+/**
+ * A member leaves a group, or is taken out of it (D28): said, to each of the others, by the
+ * device that made the change — encrypted for each alone, in an ordinary `send`, not `lasting`.
+ * - Without `member`: **the sender leaves**. What a member does when it removes a contact it
+ *   shares the group with (D21): it goes, and the others drop it from the group's list.
+ * - With `member`, a tag made as an invitation's are (`groupMemberTag`): **the creator took
+ *   that member out**. What the creator does when it removes a contact it shares the group
+ *   with: the contact goes, not the creator. Believed only from the group's creator.
+ * The one taken out is not told: the creator is no longer its contact (D21).
+ */
+export const GroupExitPayloadSchema = z.object({
+  v: z.literal(1),
+  type: z.literal('group_exit'),
+  id: GroupIdSchema,
+  member: GroupMemberTagSchema.optional(),
+});
+export type GroupExitPayload = z.infer<typeof GroupExitPayloadSchema>;
+
+/**
+ * What is inside `ciphertext` once decrypted: a message, a read receipt, a file receipt,
+ * a group invitation, an answer to one, a receipt for one, how the group ended, or a member
+ * leaving it. Never seen by the backend. A client written
+ * before receipts cannot read a receipt, nor one before groups an invitation or an
+ * answer: it neither shows nor acknowledges it, and it waits on the backend (D26, D28).
+ */
+export const PayloadSchema = z.union([
+  ReadPayloadSchema,
+  DownloadedPayloadSchema,
+  GroupInvitePayloadSchema,
+  GroupAnswerPayloadSchema,
+  GroupSeenPayloadSchema,
+  GroupResultPayloadSchema,
+  GroupExitPayloadSchema,
+  MessagePayloadSchema,
+]);
 export type Payload = z.infer<typeof PayloadSchema>;
 
 /** Client → server frames. `action` is also the API Gateway route selection key. */
