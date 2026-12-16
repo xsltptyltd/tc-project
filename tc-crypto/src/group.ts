@@ -37,3 +37,23 @@ export function isGroupId(id: string): boolean {
 export function groupMemberTag(creator: DeviceId, id: GroupId, member: DeviceId): string {
   return toBase64Url(nacl.hash(utf8Encode(`tc-group-member-v1:${creator}:${id}:${member}`)).subarray(0, 32));
 }
+
+/**
+ * How a message or a notice names a group it is about (D29): the tag of the creator in its own
+ * group. Any member can make it; it says nothing of the creator's device id to anyone else.
+ */
+export function groupRef(creator: DeviceId, id: GroupId): string {
+  return groupMemberTag(creator, id, creator);
+}
+
+/**
+ * A fingerprint of a group as one member accepted it (D29): a hash of the creator, the id and
+ * the members' tags, sorted — so that the order the creator gave them, which only decides how
+ * a group reads, does not matter; who is in it does. Made from what an invitation holds, so
+ * every member makes it the same if the creator gave them all the same list. Members compare
+ * it once, when the group is created, to know it is one group and not as many as there are lists.
+ */
+export function groupFingerprint(creator: DeviceId, id: GroupId, tags: string[]): string {
+  const sorted = [...tags].sort();
+  return toBase64Url(nacl.hash(utf8Encode(`tc-group-fingerprint-v1:${creator}:${id}:${sorted.join(',')}`)).subarray(0, 32));
+}

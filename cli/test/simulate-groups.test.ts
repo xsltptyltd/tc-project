@@ -56,7 +56,24 @@ describe.each(backends)('npm run simulate-groups, with the server %s', (_name, s
 
   it('plays every scene, in order', () => {
     const headings = lines.filter((l) => /^\n— \d+\./.test(l)).map((l) => Number(l.match(/\d+/)![0]));
-    expect(headings).toEqual(Array.from({ length: 23 }, (_, i) => i + 1));
+    expect(headings).toEqual(Array.from({ length: 26 }, (_, i) => i + 1));
+  });
+
+  it('shares a file with a group once: one key for all, one upload, each member has it, and the file is gone after the last', () => {
+    const text = scene(25).join('\n');
+    expect(text).toContain('encrypted once, with one key for all of them');
+    expect(text).toContain('uploaded once;');
+    expect(text).toContain('the key is in a message to each, encrypted for each');
+    // each member saved it, intact, by the key in its own message
+    expect(text).toMatch(/\[bob\] +saved received\/bob\/plan\.txt/);
+    expect(text).toMatch(/\[carol\] +saved received\/carol\/plan\.txt/);
+    // the sender hears, member by member
+    expect(text).toMatch(/\[alice\] > Bobby has \[file: plan\.txt\]/);
+    expect(text).toMatch(/\[alice\] > CD has \[file: plan\.txt\]/);
+    // and what must not happen does not: a second link, an outsider, someone who left
+    expect(text).toContain('✓ bob is refused a second link');
+    expect(text).toContain('✓ erin is refused');
+    expect(text).toContain('✓ carol, who left, was sent no key');
   });
 
   it('names a group by its members: no name is ever chosen', () => {

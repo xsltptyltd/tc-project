@@ -32,6 +32,22 @@ them a file. It also runs as a web page, to work on it without a phone (below).
   reported. A file has a receipt of its own: under one you sent, "they have the file"
   once their device downloaded, verified and kept it — which is not the same as read.
 
+- **Groups** (`design/DECISIONS.md` D28, D29): "Groups" in the thread. A group is people who have all
+  met each other — a circle, a way to write to several at once, never a conversation: it has no
+  messages of its own. *New group*: choose at least two of your people; each is asked, and checks on
+  their own phone that they know everyone in it; it exists when everyone has joined. Invitations
+  show on the same screen (Join / Decline; a phone that has not met everyone cannot join, and says
+  so to the creator by itself). A group is a destination beside the people in the drawer, and says
+  whom it will reach (*Reaches: BB, CD*); a message to it is one message to each, with a receipt
+  of its own (*sent to BB, CD · read by BB*), and shows in the others' thread as *AZ · in AZ - BB - CD*.
+  A **picture** or any file is shared the same way: encrypted once, with one key for all, uploaded once; the
+  key goes to each person in a message of its own, and a picture is shown in everyone's chat (*AZ · in the group*).
+  A member the server has lost as a contact does not stop the others: the sender is told who did not get it.
+  A group has a **nickname on this phone only** — set with no connection, never sent. It is left
+  from its screen; its creator alone can delete it, for everyone. Someone leaving, or being taken
+  out, is not announced: the list of who a message reaches just follows. Removing a contact asks
+  first which groups you would leave.
+
 Not built: the QR code and camera — the code is text, copied and pasted — and
 Bluetooth. **A room stands in for being side by side:** a field on the "Add someone"
 screen, `1` by default, so everyone is in the same room unless it is changed. It is the
@@ -44,6 +60,9 @@ App.tsx                 state, connection, and which screen is shown
 src/ThreadScreen.tsx    the one thread, and who the next message goes to
 src/ContactsScreen.tsx  the list of people
 src/ContactScreen.tsx   one person: write to, rename, take back, remove
+src/GroupsScreen.tsx    invitations to answer, the groups you are in, the ones you proposed
+src/NewGroupScreen.tsx  choose who to ask
+src/GroupScreen.tsx     one group: who it reaches, a nickname, write to, leave, delete
 src/MeetScreen.tsx      show a code / use a code
 src/SettingsScreen.tsx  initials, server
 src/room.ts             the room, as a Proximity
@@ -171,3 +190,49 @@ backend holds meanwhile, and one altered there.
 - **When one fails,** what each person's screen showed is saved in `e2e/failures/`.
 - **Only the web page is tested this way.** What differs on a phone — `src/platform/`:
   secure storage, the file picker, "Open" — is not.
+
+## Tests: the web page, in a browser
+
+The app runs as a web page, so it is tested as one: `npm run test:e2e` (from the repository root)
+builds it (`expo export --platform web`), serves it, and drives a headless Chrome over its DevTools
+protocol — no browser-automation package. Each person in a test is a copy of the page in a browser
+context of its own (a separate identity), talking through a local backend started for that test; what
+is asserted is what each sees on screen. It needs the app's own install (`npm --prefix mobile-app
+install`) and a Chrome or Chromium (`CHROME_PATH` if it is somewhere unusual). The native Android app
+is not tested this way.
+
+**Only the group media tests** — a picture shared with a group, shown in everyone's chat:
+
+```
+npm run test:e2e:group-media             headless
+npm run test:e2e:headed:group-media      in windows you can watch
+npm run test:e2e:headed -- mobile-app/e2e/group_media.e2e.test.ts -t "shown properly"   one of them
+```
+
+Any file, or a test by name (`-t`), can be given after `--` to `test:e2e` and `test:e2e:headed`.
+
+**To watch the tests run**, with real Chrome windows on your screen — one per person, side by side,
+each with a badge (AZ, BB, …), and what is about to be pressed outlined in orange:
+
+```
+npm run test:e2e:headed                                   # all of them
+TC_E2E_HEADED=1 npx vitest run --config vitest.e2e.config.mts mobile-app/e2e/groups.e2e.test.ts -t "nickname"
+```
+
+Each action is followed by a pause (`TC_E2E_SLOW`, milliseconds, 500 by default) and each test ends
+with a hold so the last screen can be read (`TC_E2E_HOLD`, 2000). `TC_E2E_WINDOW_WIDTH` and
+`TC_E2E_WINDOW_HEIGHT` size the windows (600 × 1000). It needs a screen (`DISPLAY`); the tests
+themselves are the same, only slower. A first empty `about:blank` window stays open: it is Chrome's own.
+
+```
+e2e/app.e2e.test.ts     the thread, contacts, files
+e2e/groups.e2e.test.ts  making a group, writing to it, nicknames, leaving, deleting, removing a contact
+                        in a group, and a creator who gives two members different lists (forged
+                        with the creator's own key, read from its page)
+e2e/group_media.e2e.test.ts
+                        a picture shared with a group: shown decoded and whole in everyone's chat, one upload
+                        and one key for all, kept for a member who is away, not sent to one who left, and a
+                        member the server has lost does not stop the others
+e2e/world.ts            a backend of its own and as many people as a test asks for
+e2e/browser.ts          the Chrome driver; a failed test saves each person's screen to e2e/failures/
+```

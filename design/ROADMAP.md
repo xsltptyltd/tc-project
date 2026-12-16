@@ -38,6 +38,12 @@ In rough order. Each line is a goal, not a specification.
   created when everyone has joined, cancelled for everyone else when one cannot or will not —
   and each device keeps its invitations, and the groups it is in; removing a contact in a group:
   the one who removes leaves, unless they made it; the backend is told nothing (D28)
+- Group chat, after creation: the members check once that the creator gave them all the same
+  list (fingerprints, compared at creation); messages to a group, one encrypted copy each, saying
+  which group they were said in — a label, so a message still waiting when the group is deleted
+  arrives; a nickname for a group on one device only; leaving; the creator deleting; in the
+  terminal, `chat --group`, `> to`, `group-send`, `group-send-file`, `group-nickname`, `group-leave`, `group-delete`;
+  a file shared with a group: one key for all, one upload, a grant for each (D29)
 - Read receipts, from the reader's device, encrypted; read on print in the terminal,
   once on screen on the phone; kept until the sender collects them, however long;
   believed only for ids the sender recorded sending to that reader, each once (D26)
@@ -81,8 +87,8 @@ secure storage (D20).
 
 - Media: taking back a file not yet received; files larger than memory on the phone;
   a quota per device (D27); resumable uploads of large files, by multipart (D22–D25)
-- Group chat, the rest (D28): messages to a group, one encrypted copy each, and something each
-  member can check that the group is one (the creator may send different lists); what a group
-  does when the backend lacks a contact; a smaller group instead of all or nothing; leaving, adding; the app (which listens for none of this yet)
+- Group chat, the rest (D28, D29): what a group does when the backend lacks a contact; a smaller
+  group instead of all or nothing; retrying a leave or a delete that could not be told; files in a
+  group in the app (the app can use `sendFileToGroup`); the app (which listens for none of this yet)
 - iOS
 - Recovery with the secret key

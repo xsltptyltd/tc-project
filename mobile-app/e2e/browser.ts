@@ -12,6 +12,8 @@ const CHROME_CANDIDATES = [
   '/usr/bin/google-chrome',
   '/usr/bin/chromium',
   '/usr/bin/chromium-browser',
+  '/usr/local/bin/google-chrome',
+  '/usr/local/bin/chromium',
 ];
 
 export function findChrome(): string {
@@ -25,14 +27,34 @@ export function findChrome(): string {
 
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+/**
+ * `TC_E2E_HEADED=1`: Chrome with windows you can see — one per person, side by side — so that a test
+ * can be followed. Each action is then followed by a pause (`TC_E2E_SLOW`, milliseconds; 500 by default)
+ * and each test ends with a hold (`TC_E2E_HOLD`; 2000), so that what happens can be read.
+ */
+export const HEADED = process.env.TC_E2E_HEADED === '1' || process.env.TC_E2E_HEADED === 'true';
+export const SLOW_MS = HEADED ? Number(process.env.TC_E2E_SLOW ?? 500) : 0;
+export const HOLD_MS = HEADED ? Number(process.env.TC_E2E_HOLD ?? 2000) : 0;
+/** The width and height of one person's window; the next is placed beside it. */
+const WINDOW = { width: Number(process.env.TC_E2E_WINDOW_WIDTH ?? 600), height: Number(process.env.TC_E2E_WINDOW_HEIGHT ?? 1000) };
+
 /** Starts Chrome, headless, with a profile of its own. Resolves the address of its DevTools. */
 export async function startChrome(): Promise<{ address: string; stop(): Promise<void> }> {
   const profile = mkdtempSync(join(tmpdir(), 'tc-e2e-chrome-'));
   const child: ChildProcess = spawn(
     findChrome(),
-    ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--window-size=420,900', 'about:blank'],
+    [
+      ...(HEADED ? [] : ['--headless=new']),
+      '--remote-debugging-port=0',
+      `--user-data-dir=${profile}`,
+      '--no-first-run',
+      '--no-default-browser-check',
+      `--window-size=${HEADED ? `${WINDOW.width},${WINDOW.height}` : '420,900'}`,
+      'about:blank',
+    ],
     { stdio: 'ignore' },
   );
+  
   const stop = async () => {
     // Chrome writes to its profile until it is gone: wait for that before deleting it.
     const gone = new Promise<void>((resolve) => child.once('exit', () => resolve()));
@@ -68,6 +90,7 @@ export class Browser {
   private readonly waiting = new Map<number, { resolve(result: Record<string, unknown>): void; reject(error: Error): void }>();
   private readonly listeners = new Map<string, ((message: Message) => void)[]>();
   private readonly contexts: string[] = [];
+  private pages = 0;
 
   private constructor(private readonly socket: WebSocket) {
     socket.onmessage = ({ data }) => {
@@ -110,9 +133,22 @@ export class Browser {
     this.contexts.push(browserContextId as string);
     const { targetId } = await this.send('Target.createTarget', { url: 'about:blank', browserContextId, newWindow: true });
     const { sessionId } = await this.send('Target.attachToTarget', { targetId, flatten: true });
+    if (HEADED) await this.place(targetId as string, this.pages);
+    this.pages++;
     const page = new Page(this, sessionId as string);
     await page.start(url);
     return page;
+  }
+
+  /** Puts a person's window in its place on the screen: the first at the left, the next beside it. */
+  private async place(targetId: string, at: number): Promise<void> {
+    const { windowId } = await this.send('Browser.getWindowForTarget', { targetId });
+    await this.send('Browser.setWindowBounds', {
+      windowId,
+      bounds: { windowState: 'normal', left: at * (WINDOW.width + 8), top: 0, width: WINDOW.width, height: WINDOW.height },
+    }).catch(() => {});
+    // In front of the terminals and editors around it: a window nobody sees cannot be followed.
+    await this.send('Target.activateTarget', { targetId }).catch(() => {});
   }
 
   /** Closes every page opened here, and the connection. Chrome itself keeps running. */
@@ -129,6 +165,8 @@ const byTestId = (testId: string) => `document.querySelector('[data-testid=${JSO
 export class Page {
   /** What the page logged, and what it threw. */
   readonly logs: string[] = [];
+  /** What the page asked "are you sure?" with, in order. */
+  readonly dialogs: string[] = [];
   private acceptingDialogs = false;
 
   constructor(
@@ -148,6 +186,7 @@ export class Page {
       }
       if (message.method === 'Runtime.exceptionThrown') this.logs.push(`EXCEPTION ${JSON.stringify(message.params).slice(0, 400)}`);
       if (message.method === 'Page.javascriptDialogOpening') {
+        this.dialogs.push(String(message.params?.message ?? ''));
         void this.send('Page.handleJavaScriptDialog', { accept: this.acceptingDialogs });
       }
     });
@@ -191,6 +230,11 @@ export class Page {
     return this.until(`no "${testId}" on the page`, () => this.has(testId), ms);
   }
 
+  /** Until there is no "testId" on the page any more. */
+  waitGone(testId: string, ms = 8000): Promise<void> {
+    return this.until(`"${testId}" is still on the page`, async () => !(await this.has(testId)), ms);
+  }
+
   waitText(needle: string, ms = 8000): Promise<void> {
     return this.until(`"${needle}" never shown`, async () => (await this.text()).includes(needle), ms);
   }
@@ -212,6 +256,35 @@ export class Page {
     );
   }
 
+  /**
+   * The picture shown in the `nth` `picture` on the page (the last, by default), as a person would judge it: decoded
+   * — not a broken image — its real size, whether it is on screen at a size worth looking at, and what is behind it:
+   * how many bytes and their SHA-256, to compare with the file that was sent.
+   */
+  picture(nth = -1): Promise<{ width: number; height: number; shownWidth: number; shownHeight: number; onScreen: boolean; bytes: number; sha256: string }> {
+    return this.evaluate(
+      `(async () => {
+        const all = [...document.querySelectorAll('[data-testid="picture"]')];
+        const shown = all.at(${nth});
+        if (!shown) throw new Error('no picture on the page');
+        const img = shown.querySelector('img') ?? shown;
+        const src = img.src ?? getComputedStyle(shown.querySelector('div') ?? shown).backgroundImage.slice(5, -2);
+        const buffer = await (await fetch(src)).arrayBuffer();
+        const digest = [...new Uint8Array(await crypto.subtle.digest('SHA-256', buffer))].map((b) => b.toString(16).padStart(2, '0')).join('');
+        const decoded = new Image();
+        decoded.src = src;
+        await decoded.decode();
+        const box = shown.getBoundingClientRect();
+        return {
+          width: decoded.naturalWidth, height: decoded.naturalHeight,
+          shownWidth: Math.round(box.width), shownHeight: Math.round(box.height),
+          onScreen: box.width > 0 && box.height > 0 && box.left >= 0 && box.right <= window.innerWidth + 1,
+          bytes: buffer.byteLength, sha256: digest,
+        };
+      })()`,
+    );
+  }
+
   /** Whether a button or a field can be used. */
   async enabled(testId: string): Promise<boolean> {
     await this.waitFor(testId);
@@ -222,15 +295,40 @@ export class Page {
 
   async click(testId: string, userGesture = false): Promise<void> {
     await this.waitFor(testId);
+    await this.show(testId);
     await this.evaluate(`${byTestId(testId)}.click()`, userGesture);
+    await pause(SLOW_MS);
+  }
+
+  /** For a person following the test: what is about to be pressed or filled is outlined for a moment. */
+  private async show(testId: string): Promise<void> {
+    if (!HEADED) return;
+    await this.evaluate(
+      `(() => { const e = ${byTestId(testId)}; if (!e) return; const old = e.style.outline; e.style.outline = '3px solid #e8590c'; e.scrollIntoView?.({ block: 'nearest' }); setTimeout(() => { e.style.outline = old; }, 700); })()`,
+    ).catch(() => {});
+    await pause(Math.min(SLOW_MS, 250));
+  }
+
+  /** Says whose page this is: a badge in a corner — only for a person following the test. It stays across reloads. */
+  async label(text: string): Promise<void> {
+    if (!HEADED) return;
+    const script = `(() => { const put = () => { if (document.getElementById('e2e-badge') || !document.body) return;
+      const b = document.createElement('div'); b.id = 'e2e-badge'; b.textContent = ${JSON.stringify(text)};
+      b.style.cssText = 'position:fixed;right:6px;bottom:6px;z-index:2147483647;background:#e8590c;color:#fff;font:700 14px sans-serif;padding:4px 10px;border-radius:12px;pointer-events:none;opacity:.9';
+      document.body.appendChild(b); };
+      document.addEventListener('DOMContentLoaded', put); setInterval(put, 500); put(); })();`;
+    await this.send('Page.addScriptToEvaluateOnNewDocument', { source: script });
+    await this.evaluate(script).catch(() => {});
   }
 
   /** Replaces what a field holds with `text`, as typing would. */
   async fill(testId: string, text: string): Promise<void> {
     await this.waitFor(testId);
+    await this.show(testId);
     await this.evaluate(`(() => { const e = ${byTestId(testId)}; e.focus(); e.select(); })()`);
     if (text === '') await this.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 });
     else await this.send('Input.insertText', { text });
+    await pause(SLOW_MS);
   }
 
   /** Clicks something that opens a file dialog, and chooses `path` in it. */

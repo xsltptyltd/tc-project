@@ -14,8 +14,8 @@ import { basename, extname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import { encryptedFileSize, encryptFile, newFileKey, type Source } from 'tc-crypto';
-import type { IncomingMessage, TcClient } from 'tc-client';
-import { FILE_MAX_BYTES, type DeviceId, type FileAttachment } from 'tc-protocol';
+import type { GroupSendReceipt, IncomingMessage, TcClient } from 'tc-client';
+import { FILE_MAX_BYTES, type DeviceId, type FileAttachment, type GroupRef } from 'tc-protocol';
 import { decryptToFile, FileCommandError } from './file-crypto';
 
 /** A few common types, from the name's extension; the receiver only shows it. */
@@ -48,6 +48,8 @@ export async function sendFile(
   to: DeviceId[],
   path: string,
   text = '',
+  /** the group it is said in, if any (D29): each message says so */
+  group?: GroupRef,
 ): Promise<{ attachment: FileAttachment; encryptedSize: number; messageIds: string[] }> {
   const info = await stat(path).catch(() => undefined);
   if (!info?.isFile()) throw new FileCommandError(`${path}: no such file`);
@@ -63,8 +65,37 @@ export async function sendFile(
   // The key to each receiver in a message of its own: cheap — the file is not encrypted
   // again, whoever it is for.
   const messageIds: string[] = [];
-  for (const receiver of to) messageIds.push((await client.send(receiver, text, attachment)).messageId);
+  for (const receiver of to) messageIds.push((await client.send(receiver, text, attachment, group)).messageId);
   return { attachment, encryptedSize, messageIds };
+}
+
+/**
+ * Shares the file at `path` with everyone else in the group `ref` (D23, D24, D29): encrypted once, as it
+ * is read, with **one key for all**, and uploaded once; then each member is sent a message carrying the
+ * file's id, key and check value — encrypted for that member, and saying which group it was said in. The
+ * file is never encrypted for each member. A member the backend does not have as a contact does not stop
+ * the others: it is left out, and the receipt says so (`failed`). Rejects with `GroupRefused` if there is
+ * nobody to send to.
+ */
+export async function sendFileToGroup(
+  client: TcClient,
+  ref: GroupRef,
+  path: string,
+  text = '',
+): Promise<{ attachment: FileAttachment; encryptedSize: number; receipt: GroupSendReceipt }> {
+  const info = await stat(path).catch(() => undefined);
+  if (!info?.isFile()) throw new FileCommandError(`${path}: no such file`);
+  const encryptedSize = encryptedFileSize(info.size);
+  if (encryptedSize > FILE_MAX_BYTES) throw new FileCommandError(`${path} is too large: at most ${FILE_MAX_BYTES} bytes, encrypted`);
+
+  const { link, skipped } = await client.groupUploadLink(ref, encryptedSize);
+  const key = newFileKey();
+  const { check } = await uploadEncrypted(link.url, createReadStream(path), key, encryptedSize);
+  const name = basename(path);
+  const type = typeOf(name);
+  const attachment: FileAttachment = { id: link.fileId, key, check, size: info.size, name, ...(type && { type }) };
+  const receipt = await client.sendToGroup(ref, text, attachment, { skip: skipped.map((m) => m.deviceId) });
+  return { attachment, encryptedSize, receipt };
 }
 
 /**

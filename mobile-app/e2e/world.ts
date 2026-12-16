@@ -4,7 +4,9 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startLocalServer, type LocalServer } from '../../ws-backend/lambdas/local/server';
-import { Browser, type Page } from './browser';
+import { createAuthToken, encryptFor, init, type Identity } from 'tc-crypto';
+import type { Payload } from 'tc-protocol';
+import { Browser, HOLD_MS, type Page } from './browser';
 
 /** Where the screens of a failed test are saved. */
 const FAILURES = join(import.meta.dirname, 'failures');
@@ -45,6 +47,51 @@ export class Person {
   async say(text: string): Promise<void> {
     await this.page.fill('draft', text);
     await this.page.click('send');
+  }
+
+  /** The groups screen, from wherever (design/DECISIONS.md D28). */
+  async openGroups(): Promise<void> {
+    await this.toThread();
+    await this.page.click('groups');
+    await this.page.waitFor('new-group');
+  }
+
+  /** Proposes a group to `names`: ends on the groups screen, with the group pending. */
+  async proposeGroup(...names: string[]): Promise<void> {
+    await this.openGroups();
+    await this.page.click('new-group');
+    for (const name of names) await this.page.click(`pick-${name}`);
+    await this.page.click('create-group');
+    // Back on the groups screen. (The notice may already have given way to the first answer.)
+    await this.page.waitFor('new-group');
+  }
+
+  /** Says yes to the invitation to the group this person calls `group`. */
+  async joinGroup(group: string): Promise<void> {
+    await this.openGroups();
+    await this.page.click(`join-${group}`);
+    // Answered once the button is gone. (Not by the notice: when this is the last to join, "the group is
+    // created" takes its place at once.)
+    await this.page.waitGone(`join-${group}`);
+  }
+
+  /** Chooses, in the drawer, a group as who the next message goes to. */
+  async writeToGroup(group: string): Promise<void> {
+    await this.page.click('target');
+    await this.page.click(`target-group-${group}`);
+    await this.page.waitTextOf('target', `To: ${group}`);
+  }
+
+  /** From the thread to one group's screen. */
+  async openGroup(group: string): Promise<void> {
+    await this.openGroups();
+    await this.page.click(`group-${group}`);
+    await this.page.waitFor('group-members');
+  }
+
+  /** This device's identity, as the page keeps it — only a browser, for development, has it in reach. */
+  async identity(): Promise<Identity> {
+    return JSON.parse(await this.page.evaluate<string>(`localStorage.getItem('tc.identity')`)) as Identity;
   }
 
   /** From the thread to one contact's screen. */
@@ -94,6 +141,7 @@ export class World {
   async person(initials: string): Promise<Person> {
     const person = new Person(initials, await this.browser.newPage(process.env.TC_E2E_WEB_URL!), this.server.url);
     this.people.push(person);
+    await person.page.label(initials); // whose window it is, for a person following the test
     await person.setUp();
     await person.connect();
     return person;
@@ -113,6 +161,53 @@ export class World {
     await a.page.waitTextOf('notice', `Added ${b.initials}`);
   }
 
+  /**
+   * Three people — AZ, BB and CD — who have all met, and a group of the three: proposed by AZ, joined by the
+   * others and created for each, all on the thread. Each names it `AZ - BB - CD`.
+   */
+  async group3(): Promise<{ alice: Person; bob: Person; carol: Person; group: string }> {
+    const group = 'AZ - BB - CD';
+    const alice = await this.person('AZ');
+    const bob = await this.person('BB');
+    const carol = await this.person('CD');
+    await this.meetAll(alice, bob, carol);
+    await alice.proposeGroup('BB', 'CD');
+    await bob.joinGroup(group);
+    await carol.joinGroup(group);
+    await alice.page.waitTextOf('notice', 'is created');
+    for (const person of [alice, bob, carol]) {
+      await person.openGroups();
+      await person.page.waitFor(`group-${group}`);
+      await person.toThread();
+    }
+    return { alice, bob, carol, group };
+  }
+
+  /** Everyone meets everyone, one pair at a time: the clique a group needs. */
+  async meetAll(...people: Person[]): Promise<void> {
+    for (const [at, a] of people.entries()) for (const b of people.slice(at + 1)) await this.meet(a, b);
+  }
+
+  /**
+   * What a dishonest person's device could send: `payload`, encrypted from `from` to `to` with
+   * `from`'s own key, taken from its page. A creator who gives each invitee a list of its own.
+   */
+  async forge(from: Person, to: Person, payload: Payload): Promise<void> {
+    await init();
+    const [sender, receiver] = [await from.identity(), await to.identity()];
+    const socket = new WebSocket(`${this.server.url}/?auth=${createAuthToken(sender, Math.floor(Date.now() / 1000))}`);
+    await new Promise<void>((resolve, reject) => {
+      socket.onopen = () => resolve();
+      socket.onerror = () => reject(new Error('could not connect'));
+    });
+    const answered = new Promise<void>((resolve) => {
+      socket.onmessage = (event) => String(event.data).includes('"sent"') && resolve();
+    });
+    socket.send(JSON.stringify({ action: 'send', to: receiver.deviceId, ciphertext: encryptFor(sender, receiver.deviceId, payload) }));
+    await answered;
+    socket.close();
+  }
+
   /** The files the backend holds now, whatever they are called. */
   storedFiles(): string[] {
     return readdirSync(this.filesRoot, { recursive: true, withFileTypes: true })
@@ -130,6 +225,8 @@ export class World {
   }
 
   async end(): Promise<void> {
+    // Followed by eye: what the test ended on stays on screen a moment.
+    if (HOLD_MS > 0) await new Promise((resolve) => setTimeout(resolve, HOLD_MS));
     await this.browser.close();
     await this.server.close();
     rmSync(this.filesRoot, { recursive: true, force: true });

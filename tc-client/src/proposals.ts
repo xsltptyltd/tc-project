@@ -43,6 +43,12 @@ export interface Proposal {
   failed: boolean;
   /** created: every invitee joined. Final. */
   created: boolean;
+  /**
+   * The group it became has been written to this device's group book (D29), once. After that the
+   * book is the group's: leaving or deleting it must not be undone by the proposal, which stays
+   * `created` for the day it is kept.
+   */
+  established?: true;
 }
 
 /**
@@ -94,6 +100,8 @@ export interface ProposalBook {
    * before it was tried. The group cannot then be created — that person will never be asked.
    */
   markUnsent(id: GroupId, deviceId: DeviceId): Promise<void>;
+  /** The group `id` became is in the group book now: it will not be made again (D29). */
+  markEstablished(id: GroupId): Promise<void>;
   /** `deviceId` was told how `id` ended: the backend took the message. */
   markTold(id: GroupId, deviceId: DeviceId): Promise<void>;
   /**
@@ -117,6 +125,7 @@ interface Meta {
   createdAt: number;
   failed?: true;
   created?: true;
+  established?: true;
 }
 interface Entry {
   to: DeviceId;
@@ -161,6 +170,7 @@ export function storedProposalBook(
       told: who('told'),
       failed: meta.failed === true,
       created: meta.created === true,
+      ...(meta.established && { established: true as const }),
     };
   };
 
@@ -178,6 +188,7 @@ export function storedProposalBook(
     createdAt: proposal.createdAt,
     ...(proposal.failed && { failed: true as const }),
     ...(proposal.created && { created: true as const }),
+    ...(proposal.established && { established: true as const }),
   });
   const save = (proposal: Proposal) => store.write(proposal.id, toMeta(proposal), toEntries(proposal));
 
@@ -228,6 +239,9 @@ export function storedProposalBook(
           ? undefined
           : { ...proposal, unsent: [...proposal.unsent, deviceId], failed: true },
       );
+    },
+    markEstablished: async (id) => {
+      await change(id, (proposal) => (proposal.established ? undefined : { ...proposal, established: true }));
     },
     markTold: async (id, deviceId) => {
       await change(id, (proposal) =>

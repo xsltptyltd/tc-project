@@ -3,6 +3,8 @@ import {
   DELETED_LINE,
   downloadedLines,
   establishedLines,
+  groupSentLines,
+  matchGroup,
   groupChangeLine,
   groupInviteLines,
   groupListLines,
@@ -360,5 +362,73 @@ describe('what cli prints when the people in a group change (D28)', () => {
       'CD is out of the group "AZ - BB - CD": you made it, so you stay',
     ]);
     expect(removalLines('CD', { left: [], removed: [] })).toEqual([]);
+  });
+});
+
+describe('a group that exists (D29)', () => {
+  it('"> to" chooses who the next lines go to — a contact or a group, as it is spelled', () => {
+    expect(parseLine('> to BB')).toEqual({ kind: 'to', who: 'BB' });
+    expect(parseLine('  > to   Climbing club ')).toEqual({ kind: 'to', who: 'Climbing club' });
+    expect(parseLine('> to')).toEqual({ kind: 'send', text: '> to' });
+    expect(parseLine('> tomorrow')).toEqual({ kind: 'send', text: '> tomorrow' });
+  });
+
+  it('a message says which group it was said in, or that it is one you are not in', () => {
+    expect(incomingLine({ name: 'AZ', text: 'hi', group: { name: 'AZ - BB - CD' } })).toBe('< AZ [AZ - BB - CD]  hi');
+    expect(incomingLine({ name: 'AZ', text: 'hi', group: {} })).toBe('< AZ [a group you are not in]  hi');
+    expect(incomingLine({ name: 'AZ', text: 'x', file: { size: 10 }, group: { name: 'Team' } })).toBe(
+      '< AZ [Team]  [file: a file, 10 bytes]  x',
+    );
+  });
+
+  it('shows a group by its nickname, and its members after it', () => {
+    expect(
+      establishedLines([
+        { id: 'ID1', name: 'Team', nickname: 'Team', membersName: 'AZ - BB - CD' },
+        { id: 'ID2', name: 'AZ - BB', membersName: 'AZ - BB' },
+      ]),
+    ).toEqual(['Team (AZ - BB - CD)  id ID1', 'AZ - BB              id ID2']);
+  });
+
+  it('finds a group by nickname, by its members, or by the start of its id — and only if one', () => {
+    const groups = [
+      { id: 'abcdef1234567890', name: 'Team', nickname: 'Team', membersName: 'AZ - BB - CD' },
+      { id: 'abcdxx0000000000', name: 'AZ - BB - EF', membersName: 'AZ - BB - EF' },
+    ];
+    expect(matchGroup(groups, 'Team')).toEqual({ group: groups[0] });
+    expect(matchGroup(groups, 'AZ - BB - CD')).toEqual({ group: groups[0] });
+    expect(matchGroup(groups, 'AZ - BB - EF')).toEqual({ group: groups[1] });
+    expect(matchGroup(groups, 'abcdef')).toEqual({ group: groups[0] });
+    expect(matchGroup(groups, 'abcd')).toEqual({ error: '"abcd" means 2 groups: give more of its id' });
+    expect(matchGroup(groups, 'abc')).toMatchObject({ error: expect.stringContaining('no group of yours') });
+    expect(matchGroup(groups, 'Nope')).toMatchObject({ error: expect.stringContaining('no group of yours') });
+  });
+
+  it('says who a message to a group went to, and who it did not', () => {
+    expect(
+      groupSentLines({ group: { name: 'Team' }, sent: [{ to: { name: 'BB' } }, { to: { name: 'CD' } }], failed: [] }),
+    ).toEqual(['> sent to BB and CD in "Team"']);
+    expect(
+      groupSentLines({
+        group: { name: 'Team' },
+        sent: [{ to: { name: 'BB' } }],
+        failed: [
+          { to: { name: 'CD' }, reason: 'not_a_contact' },
+          { to: { name: 'EF' }, reason: 'not_sent' },
+        ],
+      }),
+    ).toEqual([
+      '> sent to BB in "Team"',
+      '  not sent to CD: the server does not have them as a contact — meet and add each other again',
+      '  not sent to EF',
+    ]);
+  });
+
+  it('says when a group was deleted, and what the check at its creation found', () => {
+    const group = { name: 'AZ - BB - CD', creator: { name: 'AZ' } };
+    expect(groupChangeLine({ kind: 'deleted', group })).toBe('> the group "AZ - BB - CD" was deleted by AZ: you are out of it');
+    expect(groupChangeLine({ kind: 'verified', group, member: { name: 'BB' } })).toBe('> BB holds the same group "AZ - BB - CD" as you');
+    expect(groupChangeLine({ kind: 'mismatch', group, member: { name: 'BB' } })).toContain('BB holds another list for the group "AZ - BB - CD"');
+    expect(groupChangeLine({ kind: 'mismatch', group, member: { name: 'BB' } })).toContain('You are out of it');
   });
 });

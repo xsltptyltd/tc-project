@@ -271,6 +271,21 @@ describe('a proposal book', () => {
     });
   });
 
+  describe('markEstablished (D29)', () => {
+    it('says once that the group it became was written to the group book, and keeps it across reads', async () => {
+      const book = memoryProposalBook({ now: () => NOW });
+      const p = proposal([device(), device()], { created: true });
+      await book.put(p);
+      expect((await book.get(p.id))!.established).toBeUndefined();
+
+      await book.markEstablished(p.id);
+      await book.markEstablished(p.id);
+      await book.markEstablished(newGroupId()); // no such proposal: nothing
+
+      expect(await book.get(p.id)).toEqual({ ...p, established: true });
+    });
+  });
+
   describe('forget (a contact ended)', () => {
     it('takes the person out of every proposal, and a proposal with nobody left goes', async () => {
       const book = memoryProposalBook({ now: () => NOW });

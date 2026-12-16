@@ -2,7 +2,7 @@
 // them. Their messages are not here: everything said is in the one thread.
 import { useState } from 'react';
 import { Text, TextInput, View } from 'react-native';
-import { nameOf, type Contact } from 'tc-client';
+import { nameOf, type Contact, type ContactRemoval } from 'tc-client';
 import { Button } from './Button';
 import { confirm } from './platform/confirm';
 import { styles } from './styles';
@@ -17,6 +17,8 @@ export function ContactScreen(props: {
   /** `undefined` goes back to the label. Resolves an explanation if the alias is refused. */
   onAlias(alias: string | undefined): Promise<string | undefined>;
   onRemove(): void;
+  /** The groups removing them would end for this phone, before it is done (D28). */
+  onPreviewRemoval(): Promise<ContactRemoval>;
 }) {
   const [alias, setAlias] = useState(props.contact.alias ?? '');
   const [aliasProblem, setAliasProblem] = useState<string>();
@@ -27,10 +29,20 @@ export function ContactScreen(props: {
   }
 
   async function confirmRemove() {
+    // The groups you share: leaving them is part of it (D28), so say so before, not after.
+    const groups = await props.onPreviewRemoval().catch((): ContactRemoval => ({ left: [], removed: [] }));
+    const groupsNote =
+      (groups.left.length > 0
+        ? ` You will also leave ${groups.left.map((g) => g.name).join(', ')}: you removed someone in ${groups.left.length > 1 ? 'them' : 'it'}, and did not make ${groups.left.length > 1 ? 'them' : 'it'}.`
+        : '') +
+      (groups.removed.length > 0
+        ? ` In ${groups.removed.map((g) => g.name).join(', ')}, which you made, you stay and they are taken out.`
+        : '') +
+      (groups.left.length + groups.removed.length > 0 ? ' The others in those groups are told.' : '');
     const sure = await confirm(
       `Remove ${nameOf(props.contact)}?`,
       'You will no longer be contacts, on either side, and messages and files waiting between you are deleted. ' +
-        'To write to each other again you must meet again.',
+        `To write to each other again you must meet again.${groupsNote}`,
       'Remove',
     );
     if (sure) props.onRemove();

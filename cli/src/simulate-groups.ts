@@ -15,7 +15,11 @@
 //   18. an invitation that does not list you, and one asked to last · 19. what a person
 //   cannot answer · 20. a proposal from yesterday · 21. a contact removed mid-proposal ·
 //   22. a contact removed in a group that exists: the one who removes leaves, unless they
-//   made it · 23. what is left for you to open
+//   made it · 23. after it is created: the check that it is one group, speaking in it, a
+//   nickname, leaving, and the creator deleting it, with a message still on its way · 24. a
+//   creator who tells two members different lists · 25. a file shared with a group: one key for
+//   all, one upload, a grant for each, and the file gone after the last · 26. what is left for
+//   you to open
 //
 // It ends with every group its creator proposed, with what it should be and what it is —
 // any difference is a PROBLEM, and the run fails — and leaves a world to look at, as any
@@ -30,6 +34,9 @@
 // The story is fixed: no seed. The server needs to be running (npm run dev:server), and
 // keeps everything in memory: restart it, and the invitations waiting in the last scene,
 // and the contacts, are gone — run this again.
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createAuthToken, encryptFor, groupMemberTag, newGroupId } from 'tc-crypto';
 import {
   ContactList,
@@ -39,29 +46,34 @@ import {
   type GroupChange,
   type GroupInvitation,
   type GroupProposal,
+  type GroupSendReceipt,
   type GroupStatus,
   type GroupStatusEvent,
   type InvitationView,
   type TcClient,
 } from 'tc-client';
-import type { DeviceId, GroupId, Payload } from 'tc-protocol';
+import type { DeviceId, FileAttachment, GroupId, GroupRef, Payload } from 'tc-protocol';
 import { ChatReceipts } from './chat-receipts';
 import {
   establishedLines,
   groupChangeLine,
   groupInviteLines,
+  groupFileSentLines,
   groupListLines,
   groupResultLine,
+  groupSentLines,
   groupsHeading,
   groupStatusLine,
   incomingLine,
   invitationLines,
   proposedLines,
   removalLines,
+  savedLine,
   shortId,
   SEEN_COMMAND,
   seenLine,
 } from './commands';
+import { receiveFile, sendFileToGroup } from './file-transfer';
 import type { Profiles } from './profile';
 import { Crowd, makeProfiles, prepare, runAsCommand, simulationOptions, type Person } from './simulation';
 
@@ -141,6 +153,10 @@ interface Heard {
   results: Array<{ invitation: InvitationView; result: 'created' | 'cancelled' }>;
   /** how the people in a group this person is in changed */
   changes: GroupChange[];
+  /** the members' check of a group at its creation (D29): `verified` or `mismatch` */
+  checks: GroupChange[];
+  /** the files that came, as `cli chat` saves them: what the message said, and where the file was kept */
+  files: Array<{ id: string; from: string; file: FileAttachment; group?: { ref: string; name?: string }; path?: string; problem?: string }>;
   lines: string[];
 }
 
@@ -168,6 +184,21 @@ class Chat {
       client.onMessage((m) => {
         this.say(incomingLine(m));
         this.receipts.printed(m);
+        if (!m.file) return;
+        // A file comes with its message and is fetched at once, as `cli chat` does: downloaded, verified,
+        // decrypted, kept — and the backend told (D24).
+        const entry: Heard['files'][number] = { id: m.id, from: this.sim.nameOfDevice(m.from), file: m.file, ...(m.group && { group: m.group }) };
+        heard.files.push(entry);
+        receiveFile(client, m, this.sim.receivedDir(this.person.name))
+          .then(({ path }) => {
+            entry.path = path;
+            this.say(savedLine(`received/${this.person.name}/${path.split('/').at(-1)}`));
+            this.receipts.saved(m);
+          })
+          .catch((error: unknown) => {
+            entry.problem = error instanceof Error ? error.message : String(error);
+            this.say(`  not saved: ${entry.problem}`);
+          });
       });
       client.onGroupInvite((invitation) => {
         heard.invitations.push(invitation);
@@ -183,7 +214,7 @@ class Chat {
         this.say(groupResultLine(invitation, result));
       });
       client.onGroupChange((change) => {
-        heard.changes.push(change);
+        (change.kind === 'verified' || change.kind === 'mismatch' ? heard.checks : heard.changes).push(change);
         const line = groupChangeLine(change);
         if (line) this.say(line);
       });
@@ -209,6 +240,25 @@ class Chat {
     this.say('> sent');
   }
 
+  /** A line typed with a group chosen (D29): one message to each member, each saying which group. */
+  async writeGroup(ref: GroupRef, text: string): Promise<GroupSendReceipt> {
+    this.say(text);
+    const receipt = await this.client.sendToGroup(ref, text);
+    for (const { messageId } of receipt.sent) this.receipts.sent(messageId, { text });
+    for (const line of groupSentLines(receipt)) this.say(line);
+    return receipt;
+  }
+
+  /** `> file <path>` with a group chosen: one key for all, one upload, and the key in a message to each (D29). */
+  async writeGroupFile(ref: GroupRef, path: string, text = '') {
+    this.say(`> file ${path.split('/').at(-1)}`);
+    const sent = await sendFileToGroup(this.client, ref, path, text);
+    for (const { messageId } of sent.receipt.sent) this.receipts.sent(messageId, { file: sent.attachment.name ?? 'a file' });
+    const lines = groupFileSentLines({ name: sent.attachment.name ?? 'a file', size: sent.attachment.size }, sent.encryptedSize, sent.receipt);
+    for (const line of lines) this.say(line.replace(/^sent/, '> sent'));
+    return sent;
+  }
+
   /** ctrl-d: what was said to be seen goes first, as `cli chat` does. */
   async close(): Promise<void> {
     await this.receipts.flush();
@@ -230,6 +280,22 @@ class Simulation {
   private explained = false;
   private readonly chats = new Map<string, Chat>();
   private readonly hearings = new Map<string, Heard>();
+  /** Where the files the chats receive are kept, and the ones they send are made: gone when the run is. */
+  readonly work = mkdtempSync(join(tmpdir(), 'tc-simulation-groups-'));
+
+  /** `.tc/received/<name>/`, as `cli chat` has it. */
+  receivedDir(name: string): string {
+    const dir = join(this.work, 'received', name);
+    mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
+  /** A file of `bytes` to send, by the name given: written here, for `writeGroupFile`. */
+  makeFile(name: string, bytes: Uint8Array): string {
+    const path = join(this.work, name);
+    writeFileSync(path, bytes);
+    return path;
+  }
 
   constructor(
     readonly crowd: Crowd,
@@ -255,7 +321,7 @@ class Simulation {
 
   heard(name: string): Heard {
     let heard = this.hearings.get(name);
-    if (!heard) this.hearings.set(name, (heard = { invitations: [], statuses: [], results: [], changes: [], lines: [] }));
+    if (!heard) this.hearings.set(name, (heard = { invitations: [], statuses: [], results: [], changes: [], checks: [], files: [], lines: [] }));
     return heard;
   }
 
@@ -537,6 +603,16 @@ class Simulation {
     await answered;
     socket.close();
   }
+}
+
+/** Everyone in `names` is shown the invitation `id`, joins, and the group is created for them and its creator (alice). */
+async function joinAll(sim: Simulation, names: string[], id: GroupId): Promise<void> {
+  await sim.until(`${names.join(' and ')} to be shown it`, () => names.every((n) => sim.heard(n).invitations.some((i) => i.groupId === id)));
+  for (const n of names) await sim.answer(n, 'join', id);
+  await sim.until('everyone to be told it is created', () =>
+    sim.heard('alice').statuses.some((s) => s.what === 'created' && s.status.groupId === id) &&
+    names.every((n) => sim.heard(n).results.some((r) => r.invitation.groupId === id && r.result === 'created')),
+  );
 }
 
 type Scene = { title: string; run: (sim: Simulation) => Promise<void> };
@@ -1131,6 +1207,157 @@ const SCENES: Scene[] = [
     },
   },
   {
+    title: 'after it is created: the members check it is one group — then speak in it, nickname it, leave it, and its creator deletes it',
+    async run(sim) {
+      const members = ['bob', 'carol'];
+      const proposal = await sim.proposeNoted('alice', members, { state: 'created', joined: members, gone: ['alice', 'bob', 'carol'], tag: 'spoken in, then deleted' });
+      await joinAll(sim, members, proposal.groupId);
+      const mine = async (name: string) => (await sim.chat(name).client.establishedGroups()).find((g) => g.id === proposal.groupId)!;
+      const checks = (name: string, kind: string) => sim.heard(name).checks.filter((c) => c.kind === kind && c.group.id === proposal.groupId).length;
+
+      sim.step('— the check, once, at creation: each member tells the others the list it accepted, and they compare');
+      await sim.until('each to have heard from the other two', () => ['alice', ...members].every((n) => checks(n, 'verified') === 2));
+      sim.check('each of the three found the other two hold the same list', ['alice', ...members].map((n) => checks(n, 'verified')), [2, 2, 2]);
+      sim.check('nobody found a difference', ['alice', ...members].map((n) => checks(n, 'mismatch')), [0, 0, 0]);
+
+      sim.step('— alice says something in the group: one message to each, encrypted for each, saying where it was said');
+      const aliceGroup = await mine('alice');
+      const receipt = await sim.chat('alice').writeGroup(aliceGroup.ref, 'dinner at 8?');
+      sim.check('it went to bob and carol, one message each', [receipt.sent.length, receipt.failed.length, new Set(receipt.sent.map((x) => x.messageId)).size], [2, 0, 2]);
+      for (const name of members) {
+        const group = await mine(name);
+        await sim.until(`${name} to be shown it`, () => sim.heard(name).lines.some((l) => l.includes('dinner at 8?') && l.startsWith('<')));
+        sim.check(`${name} is shown it as said in the group — by ${name}'s own name for it`, sim.heard(name).lines.some((l) => l.endsWith(`[${group.name}]  dinner at 8?`)), true);
+      }
+
+      sim.step('— carol calls the group something else, on her device only: nothing is sent');
+      const heardBefore = ['alice', 'bob', 'carol'].map((n) => sim.heard(n).lines.length);
+      const named = await sim.chat('carol').client.setGroupNickname((await mine('carol')).ref, 'Dinner club');
+      sim.step(`[carol] $ npm run cli -- group-nickname carol ${aliceGroup.id.slice(0, 6)} "Dinner club"   (no connection needed)`);
+      sim.check('carol\'s group is "Dinner club", and keeps its members\' names', [named.name, named.membersName === (await mine('carol')).membersName], ['Dinner club', true]);
+      sim.check('alice and bob still name it by its members', [(await mine('alice')).nickname, (await mine('bob')).nickname], [undefined, undefined]);
+      await sim.quiet();
+      sim.check('nobody is told: no message went to anyone for it', ['alice', 'bob', 'carol'].map((n) => sim.heard(n).lines.length), heardBefore);
+      await sim.chat('alice').writeGroup(aliceGroup.ref, 'I booked it');
+      await sim.until('carol and bob to be shown it', () => ['carol', 'bob'].every((n) => sim.heard(n).lines.some((l) => l.startsWith('<') && l.endsWith('I booked it'))));
+      sim.check('carol is shown it as said in "Dinner club"', sim.heard('carol').lines.some((l) => l.endsWith('[Dinner club]  I booked it')), true);
+      const bobGroup = await mine('bob');
+      sim.check('bob is shown it by his name for the group', sim.heard('bob').lines.some((l) => l.endsWith(`[${bobGroup.name}]  I booked it`)), true);
+
+      sim.step('— carol leaves: she is out of her book, and alice and bob take her out of theirs');
+      const changes = ['alice', 'bob'].map((n) => sim.heard(n).changes.length);
+      await sim.chat('carol').client.leaveGroup((await mine('carol')).ref);
+      await sim.until('alice and bob to be told', () => ['alice', 'bob'].every((n, i) => sim.heard(n).changes.length > changes[i]!));
+      const rest = ['alice', 'bob'].map((n) => sim.idOf(n)).sort();
+      sim.check('alice and bob are in it, without carol', await Promise.all(['alice', 'bob', 'carol'].map((n) => sim.rosterOf(n, proposal.groupId))), [rest, rest, undefined]);
+
+      sim.step('— bob is away when alice speaks, and alice then deletes the group: the message still reaches him');
+      await sim.closeChat('bob');
+      await sim.chat('alice').writeGroup(aliceGroup.ref, 'still there?');
+      await sim.chat('alice').client.deleteGroup(aliceGroup.ref);
+      sim.check('alice is out of it', await sim.rosterOf('alice', proposal.groupId), undefined);
+      await sim.openChat('bob');
+      await sim.until('bob to be shown it, and told it is deleted', () => sim.heard('bob').lines.some((l) => l.endsWith('still there?')) && sim.heard('bob').changes.some((c) => c.kind === 'deleted'));
+      sim.check('the message arrived although the group was deleted on its way', sim.heard('bob').lines.some((l) => l.includes('  still there?') && l.startsWith('<')), true);
+      sim.check('and bob is told the group is deleted, and is out of it', [sim.heard('bob').changes.at(-1)?.kind, await sim.rosterOf('bob', proposal.groupId)], ['deleted', undefined]);
+      sim.check('only its creator could: bob, who did not make it, is refused', await sim.chat('bob').client.deleteGroup('X'.repeat(43)).then(() => 'deleted', (e: Error) => e.message), 'you are not in that group');
+    },
+  },
+  {
+    title: 'a creator who tells two members different lists: they compare at creation, find out, and both leave',
+    async run(sim) {
+      const id = newGroupId();
+      const alice = sim.idOf('alice');
+      const tag = (n: string) => groupMemberTag(alice, id, sim.idOf(n));
+      const forBob = ['alice', 'bob', 'beth', 'carol'].map(tag);
+      const forCarol = ['alice', 'bob', 'carol'].map(tag); // beth is left out of the list carol is given
+      sim.step('alice invites bob with four in the group, and carol with three — the same id, two lists');
+      const [bob0, carol0] = [sim.heard('bob').invitations.length, sim.heard('carol').invitations.length];
+      await sim.rawSend('alice', 'bob', { v: 1, type: 'group_invite', id, members: forBob });
+      await sim.rawSend('alice', 'carol', { v: 1, type: 'group_invite', id, members: forCarol });
+      await sim.invitationSince('bob', bob0);
+      await sim.invitationSince('carol', carol0);
+      sim.check('each is shown an invitation it can join: every list holds only people it knows', [sim.heard('bob').invitations.at(-1)?.joinable, sim.heard('carol').invitations.at(-1)?.joinable], [true, true]);
+      await sim.answer('bob', 'join', id);
+      await sim.answer('carol', 'join', id);
+      sim.step('alice says "created" to each, with the list it gave that one');
+      await sim.rawSend('alice', 'bob', { v: 1, type: 'group_result', id, result: 'created', members: forBob });
+      await sim.rawSend('alice', 'carol', { v: 1, type: 'group_result', id, result: 'created', members: forCarol });
+      const found = (n: string) => sim.heard(n).checks.filter((c) => c.kind === 'mismatch' && c.group.id === id).length;
+      await sim.until('bob and carol to find out', () => found('bob') > 0 && found('carol') > 0);
+      sim.check('bob and carol each find the other holds another list', [found('bob'), found('carol')], [1, 1]);
+      sim.check('and each is out of the group: neither has it', await Promise.all(['bob', 'carol'].map((n) => sim.rosterOf(n, id))), [undefined, undefined]);
+      sim.check('their chats say so', ['bob', 'carol'].map((n) => sim.heard(n).lines.some((l) => l.includes('holds another list for the group'))), [true, true]);
+      await sim.quiet();
+      sim.check('beth, who is in bob\'s list and not in carol\'s, has no group either', await sim.rosterOf('beth', id), undefined);
+    },
+  },
+  {
+    title: 'a file shared with a group: encrypted once with one key for all, uploaded once — each member gets the key in a message of its own',
+    async run(sim) {
+      const members = ['bob', 'carol'];
+      const proposal = await sim.proposeNoted('alice', members, { state: 'created', joined: members, seen: ['bob'], gone: ['carol'], tag: 'file shared' });
+      await joinAll(sim, members, proposal.groupId);
+      const viewOf = async (name: string) => (await sim.chat(name).client.establishedGroups()).find((g) => g.id === proposal.groupId)!;
+      const ref = (await viewOf('alice')).ref;
+      const bytes = new TextEncoder().encode('the plan for saturday, one line after the other.\n'.repeat(300));
+      const heardFiles = (name: string) => sim.heard(name).files;
+      const saved = (name: string) => heardFiles(name).at(-1)?.path;
+      const same = (name: string) => { const path = saved(name); return path !== undefined && Buffer.from(readFileSync(path)).equals(Buffer.from(bytes)); };
+
+      sim.step('carol closes her chat: the file will wait for her');
+      await sim.closeChat('carol');
+      sim.step('alice shares a file with the group — `> file plan.txt`, with the group chosen');
+      const sent = await sim.chat('alice').writeGroupFile(ref, sim.makeFile('plan.txt', bytes), 'for saturday');
+      sim.check('it went to bob and carol, one message each', [sent.receipt.sent.map((x) => x.to.name), sent.receipt.failed.length], [[await sim.nameIn('alice', 'bob'), await sim.nameIn('alice', 'carol')], 0]);
+      sim.check('each member has a message of its own: the key is sent twice, the file once', new Set(sent.receipt.sent.map((x) => x.messageId)).size, 2);
+
+      await sim.until('bob to have saved it', () => saved('bob') !== undefined);
+      const bobGroup = await viewOf('bob');
+      sim.check('bob is shown it as said in the group, with its text', sim.heard('bob').lines.some((l) => l.includes(`[${bobGroup.name}]  [file: plan.txt, ${bytes.length} bytes]  for saturday`)), true);
+      sim.check('bob has the file, intact: decrypted with the key the message carried', same('bob'), true);
+      const fileId = sent.attachment.id;
+      sim.check('the file is the one alice uploaded, with the key she made: the same for everyone', heardFiles('bob').at(-1)?.file, sent.attachment);
+
+      sim.step('bob types "> seen": alice hears, from bob, that he has the file — and only bob');
+      await sim.chat('bob').seen();
+      const bobName = await sim.nameIn('alice', 'bob');
+      const carolName = await sim.nameIn('alice', 'carol');
+      await sim.until('alice to be told bob has it', () => sim.heard('alice').lines.some((l) => l === `> ${bobName} has [file: plan.txt]`));
+      await sim.quiet();
+      sim.check('alice is not told carol has it: she has not', sim.heard('alice').lines.some((l) => l === `> ${carolName} has [file: plan.txt]`), false);
+
+      sim.step('bob has it, so the server gives him no link for it again; it is kept for carol');
+      const again = await sim.chat('bob').client.downloadLink(fileId).then(() => 'a link', (error: { code?: string }) => error.code);
+      sim.check('bob is refused a second link', again, 'file_invalid');
+      sim.step('erin is alice’s contact, but is not in the group: the file was never hers');
+      const outsider = await sim.chat('erin').client.downloadLink(fileId).then(() => 'a link', (error: { code?: string }) => error.code);
+      sim.check('erin is refused', outsider, 'file_invalid');
+
+      sim.step('carol opens her chat: the key, and then the file, are there for her');
+      await sim.openChat('carol');
+      await sim.until('carol to have saved it', () => saved('carol') !== undefined);
+      sim.check('carol has the same file, intact — with the same key as bob, from a message of her own', [same('carol'), heardFiles('carol').at(-1)?.file], [true, sent.attachment]);
+      await sim.chat('carol').seen();
+      await sim.until('alice to be told carol has it too', () => sim.heard('alice').lines.some((l) => l === `> ${carolName} has [file: plan.txt]`));
+      const gone = await sim.chat('carol').client.downloadLink(fileId).then(() => 'a link', (error: { code?: string }) => error.code);
+      sim.check('each has it: the file is gone from the server, for anyone', gone, 'file_invalid');
+
+      sim.step('carol leaves the group; alice shares another file — it goes to bob only');
+      const changes = sim.heard('alice').changes.length;
+      await sim.chat('carol').client.leaveGroup((await viewOf('carol')).ref);
+      await sim.until('alice to be told', () => sim.heard('alice').changes.length > changes);
+      const before = heardFiles('carol').length;
+      const second = await sim.chat('alice').writeGroupFile(ref, sim.makeFile('notes.txt', new TextEncoder().encode('after the dinner\n')));
+      sim.check('it went to bob alone', [second.receipt.sent.map((x) => x.to.name), second.receipt.failed.length], [[bobName], 0]);
+      await sim.until('bob to have it', () => heardFiles('bob').some((f) => f.file.name === 'notes.txt' && f.path !== undefined));
+      await sim.quiet();
+      sim.check('carol, who left, was sent no key', heardFiles('carol').length, before);
+      const leaver = await sim.chat('carol').client.downloadLink(second.attachment.id).then(() => 'a link', (error: { code?: string }) => error.code);
+      sim.check('and the server has no grant for her', leaver, 'file_invalid');
+    },
+  },
+  {
     title: 'left for you: invitations waiting on the server, nobody of theirs online',
     async run(sim) {
       for (const name of ['bob', 'beth', 'carol', 'erin']) await sim.closeChat(name);
@@ -1241,6 +1468,7 @@ export async function simulateGroups({
     return { people: PEOPLE, checks: sim.checks, notes: sim.notes, problems: sim.problems };
   } finally {
     await crowd.closeAll();
+    rmSync(sim.work, { recursive: true, force: true });
   }
 }
 

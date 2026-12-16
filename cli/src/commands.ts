@@ -12,8 +12,12 @@ export const FILE_COMMAND = '> file';
  */
 export const SEEN_COMMAND = '> seen';
 
+/** Followed by a contact or a group, says who the next lines go to — the terminal's dropdown (D29). */
+export const TO_COMMAND = '> to';
+
 export type Line =
   | { kind: 'skip' }
+  | { kind: 'to'; who: string }
   | { kind: 'delete' }
   | { kind: 'seen' }
   | { kind: 'file'; path: string }
@@ -24,6 +28,10 @@ export function parseLine(line: string): Line {
   if (!trimmed) return { kind: 'skip' };
   if (trimmed === DELETE_COMMAND) return { kind: 'delete' };
   if (trimmed === SEEN_COMMAND) return { kind: 'seen' };
+  if (trimmed.startsWith(`${TO_COMMAND} `)) {
+    const who = trimmed.slice(TO_COMMAND.length).trim();
+    if (who) return { kind: 'to', who };
+  }
   if (trimmed.startsWith(`${FILE_COMMAND} `)) {
     const path = trimmed.slice(FILE_COMMAND.length).trim();
     if (path) return { kind: 'file', path };
@@ -89,11 +97,21 @@ export function seenLine({ messages, files, invitations = 0 }: { messages: numbe
   return `> seen: told them ${parts.join(', and ')}`;
 }
 
-/** How `cli chat` prints a message it received: who, the file if there is one, the text. */
-export function incomingLine(message: { name: string; text: string; file?: { name?: string; size: number } }): string {
-  if (!message.file) return `< ${message.name}  ${message.text}`;
+/**
+ * How `cli chat` prints a message it received: who, the group it was said in if it was (D29), the
+ * file if there is one, the text. A group this device is not in — it left, or it was deleted while
+ * the message waited — is said so, and not named: all this device has of it is that it was one.
+ */
+export function incomingLine(message: {
+  name: string;
+  text: string;
+  file?: { name?: string; size: number };
+  group?: { name?: string };
+}): string {
+  const who = message.group ? `${message.name} [${message.group.name ?? 'a group you are not in'}]` : message.name;
+  if (!message.file) return `< ${who}  ${message.text}`;
   const about = `${message.file.name ?? 'a file'}, ${message.file.size} bytes`;
-  return `< ${message.name}  [file: ${about}]${message.text ? `  ${message.text}` : ''}`;
+  return `< ${who}  [file: ${about}]${message.text ? `  ${message.text}` : ''}`;
 }
 
 /** How `cli chat` prints a file it received and kept, at `path`. */
@@ -268,10 +286,74 @@ export function groupResultLine(invitation: { name: string; creator: { name: str
     : `> group "${invitation.name}" cannot be created: ${invitation.creator.name} says so`;
 }
 
-/** The groups this device is in, one line each, for `cli groups` (D28). */
-export function establishedLines(groups: Array<{ id: string; name: string }>): string[] {
-  const width = Math.max(0, ...groups.map((g) => g.name.length));
-  return groups.map((g) => `${g.name.padEnd(width)}  id ${g.id}`);
+/**
+ * The groups this device is in, one line each, for `cli groups` (D28): by name — a nickname, on this
+ * device only, and then its members after it (D29).
+ */
+export function establishedLines(groups: Array<{ id: string; name: string; nickname?: string; membersName?: string }>): string[] {
+  const shown = (g: { name: string; nickname?: string; membersName?: string }) =>
+    g.nickname && g.membersName ? `${g.name} (${g.membersName})` : g.name;
+  const width = Math.max(0, ...groups.map((g) => shown(g).length));
+  return groups.map((g) => `${shown(g).padEnd(width)}  id ${g.id}`);
+}
+
+/**
+ * Which of these groups `query` means (D29): a nickname or a name, whole, or the start of an id —
+ * four characters at least. One only: no guess between several.
+ */
+export function matchGroup<G extends { id: string; name: string; membersName?: string; nickname?: string }>(
+  groups: G[],
+  query: string,
+): { group: G } | { error: string } {
+  const byName = groups.filter((g) => g.name === query || g.nickname === query || g.membersName === query);
+  const found = byName.length > 0 ? byName : query.length >= 4 ? groups.filter((g) => g.id.startsWith(query)) : [];
+  if (found.length === 1) return { group: found[0]! };
+  if (found.length > 1) return { error: `${JSON.stringify(query)} means ${found.length} groups: give more of its id` };
+  return { error: `no group of yours is called ${JSON.stringify(query)} or has an id starting so (4 characters at least)` };
+}
+
+/**
+ * What `cli group-send-file` and `> file` in a group print (D23, D24, D29): what was shared with whom, and
+ * that it is one upload and one key — in a message to each member, encrypted for each — and not a file
+ * encrypted for each; and who it did not go to.
+ */
+export function groupFileSentLines(
+  file: { name: string; size: number },
+  encryptedSize: number,
+  receipt: {
+    group: { name: string };
+    sent: Array<{ to: { name: string } }>;
+    failed: Array<{ to: { name: string }; reason: 'not_a_contact' | 'not_sent' }>;
+  },
+): string[] {
+  const who = joinNames(receipt.sent.map((s) => s.to.name)) || 'nobody';
+  return [
+    `sent ${file.name} (${file.size} bytes) to ${who} in "${receipt.group.name}":`,
+    `  encrypted once, with one key for all of them — ${encryptedSize} bytes — and uploaded once;`,
+    `  the key is in a message to each, encrypted for each, which waits if they are offline.`,
+    '  It stays on the server until each has it, a day at most.',
+    ...receipt.failed.map((f) =>
+      f.reason === 'not_a_contact'
+        ? `  not sent to ${f.to.name}: the server does not have them as a contact — meet and add each other again`
+        : `  not sent to ${f.to.name}`,
+    ),
+  ];
+}
+
+/** What `cli group-send` and a line typed in a group print: who the message went to, and who it did not. */
+export function groupSentLines(receipt: {
+  group: { name: string };
+  sent: Array<{ to: { name: string } }>;
+  failed: Array<{ to: { name: string }; reason: 'not_a_contact' | 'not_sent' }>;
+}): string[] {
+  return [
+    `> sent to ${joinNames(receipt.sent.map((s) => s.to.name)) || 'nobody'} in "${receipt.group.name}"`,
+    ...receipt.failed.map((f) =>
+      f.reason === 'not_a_contact'
+        ? `  not sent to ${f.to.name}: the server does not have them as a contact — meet and add each other again`
+        : `  not sent to ${f.to.name}`,
+    ),
+  ];
 }
 
 /**
@@ -315,17 +397,33 @@ export function groupsHeading(name: string, initials: string | undefined, count:
  * What `cli chat` and `cli groups` print when the people in a group you are in change (D28): a
  * member left — they removed someone they share the group with — or the group's creator took
  * one out. Nothing when it is you who was taken out: a contact ending is quiet (D21), and the
- * group is simply gone from your list.
+ * group is simply gone from your list. And (D29): the group was deleted by its creator; a member
+ * checked that you hold the same list (`verified`); or they did not (`mismatch`), and you left.
  */
 export function groupChangeLine(change: {
-  kind: 'left' | 'removed' | 'taken_out';
+  kind: 'left' | 'removed' | 'taken_out' | 'deleted' | 'verified' | 'mismatch';
   group: { name: string; creator?: { name: string } };
   member?: { name: string };
 }): string | undefined {
-  if (change.kind === 'taken_out' || !change.member) return undefined;
-  return change.kind === 'left'
-    ? `> ${change.member.name} left the group "${change.group.name}"`
-    : `> ${change.member.name} was taken out of the group "${change.group.name}"${change.group.creator ? ` by ${change.group.creator.name}` : ''}`;
+  switch (change.kind) {
+    case 'taken_out':
+      return undefined;
+    case 'deleted':
+      return `> the group "${change.group.name}" was deleted${change.group.creator ? ` by ${change.group.creator.name}` : ''}: you are out of it`;
+    case 'verified':
+      return change.member ? `> ${change.member.name} holds the same group "${change.group.name}" as you` : undefined;
+    case 'mismatch':
+      return (
+        `> ${change.member?.name ?? 'someone'} holds another list for the group "${change.group.name}" than you do: ` +
+        `the one who made it told you different things. You are out of it`
+      );
+    case 'left':
+      return change.member ? `> ${change.member.name} left the group "${change.group.name}"` : undefined;
+    case 'removed':
+      return change.member
+        ? `> ${change.member.name} was taken out of the group "${change.group.name}"${change.group.creator ? ` by ${change.group.creator.name}` : ''}`
+        : undefined;
+  }
 }
 
 /**

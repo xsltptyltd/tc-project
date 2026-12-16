@@ -7,11 +7,15 @@
 // changed by the app: not when someone else writes, not by a guess when there is one
 // contact. Until someone is chosen nothing can be sent.
 //
+// The destination is a person or a group — a circle of people, only a way to write to several at
+// once (design/DECISIONS.md D29): chosen in the same drawer, shown with the people it will reach.
+// A message says which group it was said in, if it was; nothing is a thread of its own.
+//
 // Which of their messages are on screen is reported, so that the app can tell them they
 // were read (D26): received is not read — a message is read once it has been shown.
 import { useEffect, useRef, useState } from 'react';
 import { FlatList, Image, Pressable, Text, TextInput, View } from 'react-native';
-import { byName, nameOf, type Contact } from 'tc-client';
+import { byName, nameOf, type Contact, type GroupView } from 'tc-client';
 import { Button } from './Button';
 import type { KeptFile } from './platform/files';
 import { styles } from './styles';
@@ -36,6 +40,23 @@ export interface FileLine {
   had?: boolean;
 }
 
+/** Where the next message goes: one person, or everyone in a group. Chosen by the person. */
+export type Target = { kind: 'contact'; contact: Contact } | { kind: 'group'; group: GroupView };
+/** What the person chose, as the app keeps it: the contact's device id, or the group's ref. */
+export type TargetChoice = { kind: 'contact'; deviceId: string } | { kind: 'group'; ref: string };
+
+/** One person a message to a group went to (D29): each has a message of its own, so a receipt of its own. */
+export interface Recipient {
+  name: string;
+  /** the message id, once the server accepted it for them */
+  id?: string;
+  read?: boolean;
+  /** their phone downloaded, verified and kept the file (D26) */
+  had?: boolean;
+  /** not sent to them: why, in words */
+  failed?: string;
+}
+
 export interface Line {
   /** theirs: the message id; mine: made up when written, before there is one */
   key: string;
@@ -43,6 +64,13 @@ export interface Line {
   with: string;
   mine: boolean;
   text: string;
+  /**
+   * The group it was said in (D29). `name` is this phone's name for it — only if it is in that group
+   * and the sender is too; without, it says it was said in a group this phone is not in.
+   */
+  group?: { ref: string; name?: string };
+  /** A message of mine to a group: who it went to, and what each said of it. */
+  recipients?: Recipient[];
   /** mine, once the server accepted it: its message id, which a read receipt names (D26) */
   id?: string;
   /** shown under a message of mine: sending, sent, read, or why it failed */
@@ -121,10 +149,12 @@ function FileBubble(props: { line: Line; file: FileLine; online: boolean; onGet(
 export function ThreadScreen(props: {
   lines: Line[];
   contacts: Contact[];
+  /** The groups this phone is in. */
+  groups: GroupView[];
   /** Who the next message goes to, if someone was chosen. */
-  target: Contact | undefined;
+  target: Target | undefined;
   /** The person chose who to write to. */
-  onTarget(deviceId: string): void;
+  onTarget(choice: TargetChoice): void;
   online: boolean;
   onSend(text: string): void;
   /** Choose a file and send it. */
@@ -158,10 +188,11 @@ export function ThreadScreen(props: {
     props.onSend(text);
   }
 
-  function choose(deviceId: string) {
-    props.onTarget(deviceId);
+  function choose(choice: TargetChoice) {
+    props.onTarget(choice);
     setChoosing(false);
   }
+  const targetName = props.target ? (props.target.kind === 'contact' ? nameOf(props.target.contact) : props.target.group.name) : undefined;
 
   return (
     <View style={styles.flex}>
@@ -179,6 +210,7 @@ export function ThreadScreen(props: {
         }
         renderItem={({ item }) => {
           const name = names.get(item.with) ?? '?';
+          const inGroup = item.group ? ` · in ${item.group.name ?? 'a group you are not in'}` : '';
           if (item.info) {
             return (
               <Text style={styles.info} testID="info">
@@ -189,7 +221,7 @@ export function ThreadScreen(props: {
           const bubble = (
             <>
               <Text style={styles.who} testID={item.mine ? 'to' : 'from'}>
-                {item.mine ? `to ${name}` : name}
+                {item.mine ? `to ${item.recipients ? (item.group?.name ?? 'a group') : name}` : `${name}${inGroup}`}
               </Text>
               {item.file && (
                 <FileBubble
@@ -204,11 +236,17 @@ export function ThreadScreen(props: {
               {item.note && <Text style={styles.note}>{item.note}</Text>}
             </>
           );
-          // Pressing what someone said chooses them to write to: the person's own act.
+          // Pressing what someone said chooses them to write to — or the group it was said in, when this
+          // phone is in it: the person's own act.
+          const group = item.group?.name !== undefined ? props.groups.find((g) => g.ref === item.group!.ref) : undefined;
           return item.mine ? (
             <View style={[styles.bubble, styles.mine]}>{bubble}</View>
           ) : (
-            <Pressable style={[styles.bubble, styles.theirs]} onPress={() => choose(item.with)} testID="reply">
+            <Pressable
+              style={[styles.bubble, styles.theirs]}
+              onPress={() => choose(group ? { kind: 'group', ref: group.ref } : { kind: 'contact', deviceId: item.with })}
+              testID="reply"
+            >
               {bubble}
             </Pressable>
           );
@@ -224,12 +262,27 @@ export function ThreadScreen(props: {
           {byName(props.contacts).map((contact) => (
             <Pressable
               key={contact.deviceId}
-              style={[styles.drawerRow, contact.deviceId === props.target?.deviceId && styles.drawerRowChosen]}
-              onPress={() => choose(contact.deviceId)}
+              style={[styles.drawerRow, props.target?.kind === 'contact' && contact.deviceId === props.target.contact.deviceId && styles.drawerRowChosen]}
+              onPress={() => choose({ kind: 'contact', deviceId: contact.deviceId })}
               testID={`target-${nameOf(contact)}`}
             >
               <Text style={styles.contactName}>{nameOf(contact)}</Text>
               {contact.alias !== undefined && <Text style={styles.contactLabel}>{contact.label}</Text>}
+            </Pressable>
+          ))}
+          {props.groups.length > 0 && <Text style={styles.label}>Groups — a message goes to each person in it</Text>}
+          {props.groups.map((group) => (
+            <Pressable
+              key={group.ref}
+              style={[
+                styles.drawerRow,
+                props.target?.kind === 'group' && props.target.group.ref === group.ref && styles.drawerRowChosen,
+              ]}
+              onPress={() => choose({ kind: 'group', ref: group.ref })}
+              testID={`target-group-${group.name}`}
+            >
+              <Text style={styles.contactName}>{group.name}</Text>
+              <Text style={styles.contactLabel}>{group.members.map((m) => m.name).join(', ')}</Text>
             </Pressable>
           ))}
         </View>
@@ -242,19 +295,25 @@ export function ThreadScreen(props: {
           testID="target"
         >
           <Text style={[styles.targetText, props.target === undefined && styles.targetNoneText]} numberOfLines={1}>
-            {props.target ? `To: ${nameOf(props.target)}` : 'To: choose'} {choosing ? '▴' : '▾'}
+            {targetName !== undefined ? `To: ${targetName}` : 'To: choose'} {choosing ? '▴' : '▾'}
           </Text>
         </Pressable>
         <View style={styles.flex} />
         <Button title="File" kind="quiet" disabled={!canWrite} onPress={props.onSendFile} testID="send-file" />
       </View>
+      {props.target?.kind === 'group' && (
+        // Who it will reach — this phone's own list of the group, which others may not share.
+        <Text style={styles.help} testID="recipients">
+          Reaches: {props.target.group.members.map((m) => m.name).join(', ')}
+        </Text>
+      )}
       <View style={[styles.row, { paddingVertical: 8 }]}>
         <TextInput
           style={[styles.input, styles.flex]}
           value={draft}
           onChangeText={setDraft}
           placeholder={
-            !props.online ? 'Connect to write' : props.target ? `Message to ${nameOf(props.target)}` : 'Choose who to write to'
+            !props.online ? 'Connect to write' : targetName !== undefined ? `Message to ${targetName}` : 'Choose who to write to'
           }
           editable={canWrite}
           onSubmitEditing={send}

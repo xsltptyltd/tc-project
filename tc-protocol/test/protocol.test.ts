@@ -432,3 +432,33 @@ describe('GroupResultPayloadSchema (D28)', () => {
     expect(MessagePayloadSchema.safeParse(created).success).toBe(false);
   });
 });
+
+describe('a message in a group, and a member’s check of the group (D29)', () => {
+  const ref = 'R'.repeat(43);
+  const fingerprint = 'F'.repeat(43);
+
+  it('a message may say which group it was said in, and is as before without', () => {
+    expect(MessagePayloadSchema.safeParse({ v: 1, text: 'hi', group: ref }).success).toBe(true);
+    expect(MessagePayloadSchema.parse({ v: 1, text: 'hi', group: ref }).group).toBe(ref);
+    expect(MessagePayloadSchema.safeParse({ v: 1, text: 'hi' }).success).toBe(true);
+    expect(MessagePayloadSchema.safeParse({ v: 1, text: 'hi', group: 'short' }).success).toBe(false);
+    expect(PayloadSchema.parse({ v: 1, text: 'hi', group: ref })).toMatchObject({ text: 'hi', group: ref });
+  });
+
+  it('a check carries the group’s ref and a fingerprint, and a reply says so', () => {
+    const check = { v: 1, type: 'group_confirm', group: ref, fingerprint };
+    expect(PayloadSchema.parse(check)).toEqual(check);
+    expect(PayloadSchema.parse({ ...check, reply: true })).toMatchObject({ reply: true });
+    expect(PayloadSchema.safeParse({ ...check, reply: false }).success).toBe(false);
+    expect(PayloadSchema.safeParse({ ...check, fingerprint: 'short' }).success).toBe(false);
+    expect(PayloadSchema.safeParse({ v: 1, type: 'group_confirm', group: ref }).success).toBe(false);
+  });
+
+  it('a group is deleted, or a member taken out of it — not both', () => {
+    const exit = { v: 1, type: 'group_exit', id: 'A'.repeat(22) };
+    expect(PayloadSchema.safeParse({ ...exit, deleted: true }).success).toBe(true);
+    expect(PayloadSchema.safeParse({ ...exit, member: ref }).success).toBe(true);
+    expect(PayloadSchema.safeParse({ ...exit, deleted: true, member: ref }).success).toBe(false);
+    expect(PayloadSchema.safeParse({ ...exit, deleted: false }).success).toBe(false);
+  });
+});

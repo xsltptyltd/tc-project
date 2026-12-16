@@ -39,11 +39,11 @@ deployed. See `design/ROADMAP.md`.
   it is to be kept until collected, not what it says (D26).
 - **Names.** A contact appears under their initials (`PC`, or `PC2` if you already have a
   `PC`). You can give them an alias on your phone; the server never sees either.
-- **Groups (created, not yet written to).** A group is three people or more who have all met each
+- **Groups.** A group is three people or more who have all met each
   other, named by their initials — `AZ - BB - CD`. Each is invited, joins or declines; it exists when
   everyone has joined. It exists only on its
   members' phones: the server is told nothing, and carries each message as one more
-  one-to-one message. Each person's phone checks that they know everyone in it, and tells the creator's if not (D28).
+  one-to-one message. Each person's phone checks that they know everyone in it, and tells the creator's if not; once it exists, the members check among themselves that the creator gave them all the same list (D28, D29). A message in a group is still one message to each person, saying where it was said; a group can have a nickname on one phone only.
 - **What the server does know:** your initials, which devices are contacts, and when messages
   pass. Content is private; this metadata is not.
 

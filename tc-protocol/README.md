@@ -112,3 +112,12 @@ member (`GroupExitPayloadSchema`, `type: 'group_exit'`): no `member` — *I leav
 said in a third kind of receipt (`GroupSeenPayloadSchema`, `type: 'group_seen'`), naming the
 messages that carried the invitations, believed like a read receipt (D26) — but not
 `lasting`, since an invitation lives a day.
+
+**10. After a group exists (D29).** A message may carry `group`, the group's ref — a hash of its
+creator and id — as a context: *said within that group*. It is never checked again, and a message
+still waiting when the group is deleted is delivered. Once, when a group is created, each member tells
+each other its **fingerprint** of the list it accepted (`GroupConfirmPayloadSchema`, `type:
+'group_confirm'`; `reply` for the answer to a confirmation from someone not in the list, never
+answered in turn), so that a creator who gave two members different lists is found out. `group_exit`
+with `deleted: true` — only from the creator — deletes the group for everyone. The backend sees
+none of it: all of it is inside the ciphertext of ordinary `send`s.

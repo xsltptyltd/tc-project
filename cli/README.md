@@ -272,6 +272,78 @@ The others in the group are told, the next time they are online: `> BB left the 
 that is removed (D21): the group is simply gone from their `cli groups`. A group with one other
 person left is gone; with two, it is still a group.
 
+## Groups, once they exist: speaking, a nickname, leaving, deleting
+
+(`design/DECISIONS.md` D29.) Alice, Bob and Carol have made `AZ - BB - CD` and all joined. The
+moment it is created each member tells the others which list it accepted, and they compare —
+once. You see it as the others say so:
+
+```
+npm run cli -- groups alice
+> BB holds the same group "AZ - BB - CD" as you
+> CD holds the same group "AZ - BB - CD" as you
+```
+
+A creator who gave two members different lists is found out by them: `> CD holds another list for
+the group "AZ - BB - CD" than you do: the one who made it told you different things. You are out of
+it` — on both their sides.
+
+**Saying something in it**: one message to each member, encrypted for each, and each says it was
+said in the group. A group is found by its nickname, its members' names, or four characters of its id:
+
+```
+npm run cli -- group-send alice AZ-BB dinner at 8?        # by name, or by id: group-send alice 3vQe …
+> sent to BB and CD in "AZ - BB - CD"
+
+npm run cli -- chat alice --group "AZ - BB - CD"          # a chat with a group chosen
+> to BB                                                   # the terminal's dropdown: now only BB
+> to AZ - BB - CD                                         # and back to the group
+```
+
+Bob's chat prints `< AZ [AZ - BB - CD]  dinner at 8?`. **Everything that comes in is printed, from
+anyone**; the group is only said. A message still waiting when the group was deleted arrives all the
+same, as `< AZ [a group you are not in]  …`: it was encrypted for you, and you can read it.
+
+**A file, for the whole group — encrypted once, with one key for all**: the file is encrypted once, as it
+is read, and uploaded once; the key goes to each member in a message of its own, encrypted for each. Nothing is
+encrypted for each member but that message (`design/DECISIONS.md` D23, D24, D29).
+
+```
+npm run cli -- group-send-file alice Climbing ./plan.txt --text "for saturday"
+sent plan.txt (14700 bytes) to BB and CD in "Climbing":
+  encrypted once, with one key for all of them — 14736 bytes — and uploaded once;
+  the key is in a message to each, encrypted for each, which waits if they are offline.
+  It stays on the server until each has it, a day at most.
+```
+
+Or `> file ./plan.txt` in `chat alice --group Climbing`. Each member's chat saves it in `.tc/received/<name>/`
+and prints `< AZ [Climbing]  [file: plan.txt, 14700 bytes]  for saturday`; once they type `> seen` you see
+`> BB has [file: plan.txt]`, member by member. One who is offline has it waiting, for a day; the file is
+deleted from the server after the last. A member the server does not have as your contact is left out — and
+said so — instead of stopping the others.
+
+**A nickname, on your device only** — nobody else, and not the server, is ever told, and it needs no
+connection (stop the server and try):
+
+```
+npm run cli -- group-nickname bob 3vQe Climbing
+"AZ - BB - CD" is called "Climbing" here — on this device only; nobody else is told
+# Bob's chat now prints [Climbing]; Alice and Carol still see [AZ - BB - CD]
+npm run cli -- group-nickname bob Climbing                # no nickname: takes it away
+```
+
+**Leaving, deleting**: anyone can leave, and the others are told (`> BB left the group "AZ - CD"`);
+only the one who made a group can delete it for everyone (`> the group "…" was deleted by AZ: you are
+out of it`). Nobody is added to a group: delete it and make it again, and every member checks it afresh.
+
+```
+npm run cli -- group-leave bob 3vQe
+npm run cli -- group-delete alice 3vQe
+```
+
+`npm run simulate-groups` plays this: scene 25 (a file shared with a group), scene 23 (the check, speaking, a nickname, leaving, a delete
+with a message on its way) and scene 24 (a creator who tells two members different lists).
+
 ### By hand: four people, two terminals each
 
 The whole of it, from nothing. The server in one terminal (`npm run dev:server`), then, from

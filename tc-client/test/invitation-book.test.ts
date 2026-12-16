@@ -166,7 +166,7 @@ describe('a group book', () => {
     const [a, b, c] = [device(), device(), device()];
     await book.add(group([a, b, c]));
     await book.dropMember((await book.list())[0]!.ref, a);
-    expect(await book.list()).toEqual([{ ref: expect.any(String), id: expect.any(String), createdAt: NOW, roster: [b, c] }]);
+    expect(await book.list()).toEqual([{ ref: expect.any(String), id: expect.any(String), createdAt: NOW, roster: [b, c], announced: false }]);
     expect((await book.list())[0]).not.toHaveProperty('creator');
   });
 

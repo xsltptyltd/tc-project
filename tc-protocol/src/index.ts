@@ -121,6 +121,14 @@ export const FileAttachmentSchema = z.object({
 });
 export type FileAttachment = z.infer<typeof FileAttachmentSchema>;
 
+/**
+ * How a message or a group notice names the group it is about (D29): `groupMemberTag(creator,
+ * id, creator)` — a hash of the group's creator and id, 32 bytes, base64url. Every member can
+ * make it, nobody else can read anything from it, and it does not carry the creator's device id.
+ */
+export const GroupRefSchema = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
+export type GroupRef = z.infer<typeof GroupRefSchema>;
+
 /** Names a message: chosen by the backend when it accepts it, and shown to both sides. */
 export const MessageIdSchema = z.string().min(1).max(64);
 
@@ -153,6 +161,14 @@ export const MessagePayloadSchema = z.object({
   type: z.literal('message').optional(),
   text: z.string(),
   file: FileAttachmentSchema.optional(),
+  /**
+   * The group this message was said in (D29): a context, not a permission. A message is
+   * encrypted for one receiver, as ever; this only says "it happened within that group", and
+   * the receiver shows it so if it is in that group too. Never checked again after the group
+   * is created, and a message still waiting when the group is gone is delivered all the same.
+   * A client that does not know `group` ignores it and shows the text.
+   */
+  group: GroupRefSchema.optional(),
 });
 export type MessagePayload = z.infer<typeof MessagePayloadSchema>;
 
@@ -314,18 +330,42 @@ export type GroupResultPayload = z.infer<typeof GroupResultPayloadSchema>;
  *   with: the contact goes, not the creator. Believed only from the group's creator.
  * The one taken out is not told: the creator is no longer its contact (D21).
  */
-export const GroupExitPayloadSchema = z.object({
-  v: z.literal(1),
-  type: z.literal('group_exit'),
-  id: GroupIdSchema,
-  member: GroupMemberTagSchema.optional(),
-});
+export const GroupExitPayloadSchema = z
+  .object({
+    v: z.literal(1),
+    type: z.literal('group_exit'),
+    id: GroupIdSchema,
+    member: GroupMemberTagSchema.optional(),
+    /** The creator deleted the group, for everyone (D29). Believed only from its creator; not with `member`. */
+    deleted: z.literal(true).optional(),
+  })
+  .refine((exit) => !(exit.deleted && exit.member !== undefined), 'a group is deleted, or a member taken out');
 export type GroupExitPayload = z.infer<typeof GroupExitPayloadSchema>;
 
 /**
+ * A member's check of the group at its creation (D29): "this is the list I accepted" — a
+ * fingerprint of it (`groupFingerprint`, tc-crypto). Sent once, by each member's device to
+ * every other member's, when the group is created, encrypted for each. The creator gave each
+ * invitee a list of its own, and nothing else could show that they are the same list: the
+ * members compare it among themselves. One whose fingerprint is not the same is in another
+ * group than the one it is told of, and the group is left on both sides. Never sent again,
+ * and not carried by the messages the group sends afterwards.
+ * - `reply`: this was sent in answer to a confirmation from someone this device did not list
+ *   — so that one learns that its list and this one's differ. Never answered in turn.
+ */
+export const GroupConfirmPayloadSchema = z.object({
+  v: z.literal(1),
+  type: z.literal('group_confirm'),
+  group: GroupRefSchema,
+  fingerprint: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+  reply: z.literal(true).optional(),
+});
+export type GroupConfirmPayload = z.infer<typeof GroupConfirmPayloadSchema>;
+
+/**
  * What is inside `ciphertext` once decrypted: a message, a read receipt, a file receipt,
- * a group invitation, an answer to one, a receipt for one, how the group ended, or a member
- * leaving it. Never seen by the backend. A client written
+ * a group invitation, an answer to one, a receipt for one, how the group ended, a member
+ * leaving it, the group deleted, or a member's check of the group. Never seen by the backend. A client written
  * before receipts cannot read a receipt, nor one before groups an invitation or an
  * answer: it neither shows nor acknowledges it, and it waits on the backend (D26, D28).
  */
@@ -337,6 +377,7 @@ export const PayloadSchema = z.union([
   GroupSeenPayloadSchema,
   GroupResultPayloadSchema,
   GroupExitPayloadSchema,
+  GroupConfirmPayloadSchema,
   MessagePayloadSchema,
 ]);
 export type Payload = z.infer<typeof PayloadSchema>;

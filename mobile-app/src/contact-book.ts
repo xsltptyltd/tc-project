@@ -1,4 +1,16 @@
-import { storedContactBook, storedSentBook, type ContactBook, type SentBook } from 'tc-client';
+import {
+  groupKey,
+  storedContactBook,
+  storedGroupBook,
+  storedInvitationBook,
+  storedProposalBook,
+  storedSentBook,
+  type ContactBook,
+  type GroupBook,
+  type InvitationBook,
+  type ProposalBook,
+  type SentBook,
+} from 'tc-client';
 import { deviceStorage } from './platform/storage';
 
 /**
@@ -17,4 +29,19 @@ export function secureContactBook(): ContactBook {
  */
 export function secureSentBook(): SentBook {
   return storedSentBook(deviceStorage, { capacity: 200 });
+}
+
+/** The groups this phone proposed, and what each invitee answered (D28): in secure storage, ids only. */
+export function secureProposalBook(): ProposalBook {
+  return storedProposalBook(deviceStorage);
+}
+
+/** The group invitations this phone holds, until answered or a day old (D28). */
+export function secureInvitationBook(): InvitationBook {
+  return storedInvitationBook(deviceStorage, groupKey);
+}
+
+/** The groups this phone is in, with their nicknames — which never leave it (D29). */
+export function secureGroupBook(): GroupBook {
+  return storedGroupBook(deviceStorage, groupKey);
 }

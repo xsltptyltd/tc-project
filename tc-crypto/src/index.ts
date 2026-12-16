@@ -109,7 +109,7 @@ export {
   verifyInvitationMac,
 } from './invitation';
 
-export { groupMemberTag, GROUP_ID_BYTES, isGroupId, newGroupId } from './group';
+export { groupFingerprint, groupMemberTag, groupRef, GROUP_ID_BYTES, isGroupId, newGroupId } from './group';
 
 export {
   decryptFile,

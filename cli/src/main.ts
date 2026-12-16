@@ -11,11 +11,14 @@ import {
   GROUP_MAX_MEMBERS,
   GROUP_MIN_MEMBERS,
   INITIALS_MAX_LENGTH,
+  type DeviceId,
+  type GroupRef,
   type Initials,
 } from 'tc-protocol';
 import {
   AliasRefused,
   ContactList,
+  GroupNicknameRefused,
   GroupRefused,
   NotAContact,
   ProximityUnavailable,
@@ -30,6 +33,10 @@ import {
   DELETED_LINE,
   FILE_COMMAND,
   establishedLines,
+  groupFileSentLines,
+  groupSentLines,
+  matchGroup,
+  TO_COMMAND,
   groupChangeLine,
   groupInviteLines,
   groupResultLine,
@@ -55,7 +62,7 @@ import {
   fileNote,
   joinValues,
 } from './file-crypto';
-import { receiveFile, sendFile } from './file-transfer';
+import { receiveFile, sendFile, sendFileToGroup } from './file-transfer';
 import { contactLines } from './listing';
 import { ChatReceipts } from './chat-receipts';
 import { parseInitials, Profiles, type Profile } from './profile';
@@ -76,8 +83,11 @@ const USAGE = `usage:
                                    their list too, and messages waiting between you are deleted.
                                    Groups you share: you leave them — unless you made them, and
                                    then they are taken out instead. The others in a group are told
-  cli chat <name> --to <contact> [--with-receipt]
+  cli chat <name> (--to <contact> | --group <group>) [--with-receipt]
                                    connect; each line typed is sent, incoming lines are printed;
+                                   "${TO_COMMAND} <contact or group>" changes who the next lines go to —
+                                   the terminal's dropdown; what comes in is from anyone, and says
+                                   which group it was said in, if it was;
                                    "${DELETE_COMMAND}" takes back the messages they have not received
                                    yet — not that you read theirs: read receipts stay;
                                    "${FILE_COMMAND} <path>" sends them a file; files sent to you are
@@ -118,6 +128,25 @@ const USAGE = `usage:
                                    you can only join one you have met everyone in. The group is
                                    created when everyone has, and its creator tells you
   cli decline <name> <group id>    say no: the creator is told, and the group cannot be created
+  cli group-send <name> <group> <text>
+                                   say something to a group you are in: one message to each
+                                   member, encrypted for each. <group> is its nickname, its
+                                   members' names, or the start of its id (4 characters at least)
+  cli group-send-file <name> <group> <file> [--text <text>]
+                                   share a file with a group: encrypted once, with one key for
+                                   all its members, and uploaded once; the key goes to each in a
+                                   message of its own, encrypted for each, and each downloads it
+                                   when they can — a day at most. Not encrypted for each member.
+                                   Files received are saved in .tc/received/<name>/, and the
+                                   sender hears, member by member, who has it
+  cli group-nickname <name> <group> [nickname]
+                                   call a group something else, on this device only — nobody
+                                   else, and not the server, ever knows it; without a nickname,
+                                   take it away. No connection needed
+  cli group-leave <name> <group>   leave a group; the others are told and take you out. Anyone
+                                   can, the creator too
+  cli group-delete <name> <group>  delete a group, for everyone: only its creator can. To have it
+                                   again, make a new one: every member checks it afresh
   cli encrypt-file <file> [--out <path>]
                                    encrypt a file with a new key of its own, to <file>.enc;
                                    prints the key and check value the receiver needs
@@ -661,27 +690,122 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (command === 'group-send-file') {
+    let flags: { text?: string };
+    let positionals: string[];
+    try {
+      ({ values: flags, positionals } = parseArgs({
+        args: rest,
+        options: { text: { type: 'string' } },
+        strict: true,
+        allowPositionals: true,
+      }));
+    } catch (error) {
+      fail(`${error instanceof Error ? error.message : String(error)}\n\n${USAGE}`);
+    }
+    if (positionals.length !== 2) fail(USAGE);
+    const [who, path] = positionals as [string, string];
+    const profile = load(name);
+    const client = await connected(name, profile);
+    try {
+      const found = matchGroup(await client.establishedGroups(), who);
+      if ('error' in found) fail(`${found.error} — see: npm run cli -- groups ${name}`);
+      const { attachment, encryptedSize, receipt } = await sendFileToGroup(client, found.group.ref, path, flags.text ?? '');
+      for (const line of groupFileSentLines({ name: attachment.name ?? 'a file', size: attachment.size }, encryptedSize, receipt)) console.log(line);
+    } catch (error) {
+      if (error instanceof GroupRefused) fail(`not sent: ${error.message}`);
+      fail(`not sent: ${describeFileError(error)}`);
+    } finally {
+      await client.close();
+    }
+    return;
+  }
+
+  if (command === 'group-nickname') {
+    if (rest.length < 1 || rest.length > 2) fail(USAGE);
+    const profile = load(name);
+    // Not connected: a nickname is this device's own, and nothing leaves it (D29).
+    const client = clientFor(name, profile);
+    const groups = await client.establishedGroups();
+    const found = matchGroup(groups, rest[0]!);
+    if ('error' in found) fail(`${found.error} — see: npm run cli -- groups ${name}`);
+    try {
+      const view = await client.setGroupNickname(found.group.ref, rest[1]);
+      if (view.nickname) console.log(`"${view.membersName}" is called "${view.nickname}" here — on this device only; nobody else is told`);
+      else console.log(`"${view.membersName}" has no nickname any more`);
+    } catch (error) {
+      if (error instanceof GroupNicknameRefused) fail(`not changed: ${error.message}`);
+      throw error;
+    }
+    return;
+  }
+
+  if (command === 'group-send' || command === 'group-leave' || command === 'group-delete') {
+    if (rest.length < 1 || (command === 'group-send' ? rest.length < 2 : rest.length !== 1)) fail(USAGE);
+    const profile = load(name);
+    const client = await connected(name, profile);
+    try {
+      const found = matchGroup(await client.establishedGroups(), rest[0]!);
+      if ('error' in found) fail(`${found.error} — see: npm run cli -- groups ${name}`);
+      const ref = found.group.ref;
+      if (command === 'group-send') {
+        const receipt = await client.sendToGroup(ref, rest.slice(1).join(' '));
+        for (const line of groupSentLines(receipt)) console.log(line);
+      } else if (command === 'group-leave') {
+        const view = await client.leaveGroup(ref);
+        console.log(`you left the group "${view.name}"; the others are told, and take you out of it`);
+      } else {
+        const view = await client.deleteGroup(ref);
+        console.log(`you deleted the group "${view.name}"; the others are told, and are out of it`);
+        console.log('  messages still waiting for them reach them all the same. To have it again, make a new one: group-create');
+      }
+    } catch (error) {
+      if (error instanceof GroupRefused) fail(`not done: ${error.message}`);
+      throw error;
+    } finally {
+      await client.close();
+    }
+    return;
+  }
+
   if (command === 'chat') {
-    let flags: { to?: string; 'with-receipt'?: boolean };
+    let flags: { to?: string; group?: string; 'with-receipt'?: boolean };
     try {
       ({ values: flags } = parseArgs({
         args: rest,
-        options: { to: { type: 'string' }, 'with-receipt': { type: 'boolean' } },
+        options: { to: { type: 'string' }, group: { type: 'string' }, 'with-receipt': { type: 'boolean' } },
         strict: true,
         allowPositionals: false,
       }));
     } catch (error) {
       fail(`${error instanceof Error ? error.message : String(error)}\n\n${USAGE}`);
     }
-    if (!flags.to) fail(USAGE);
+    if ((flags.to === undefined) === (flags.group === undefined)) fail(USAGE);
     const withReceipt = flags['with-receipt'] === true;
     const identity = load(name);
-    // A name from the contact list, or a device id — which need not be a contact, but
-    // then nothing will be sent.
-    const found = await new ContactList(profiles.contactBook(name)).find(flags.to);
-    const to = DeviceIdSchema.safeParse(found?.deviceId ?? flags.to);
-    if (!to.success) fail(`${name} has no contact called "${flags.to}" — see: npm run cli -- contacts ${name}`);
     const client = clientFor(name, identity);
+    // Who the lines typed go to (D29): a contact, or a group — chosen here, and changed with
+    // "> to", as the phone's dropdown does. A contact is a name from the contact list, or a
+    // device id — which need not be a contact, but then nothing will be sent.
+    type Destination = { kind: 'contact'; deviceId: DeviceId } | { kind: 'group'; ref: GroupRef; name: string };
+    const contactList = new ContactList(profiles.contactBook(name));
+    const destinationOf = async (who: string): Promise<Destination | undefined> => {
+      const group = matchGroup(await client.establishedGroups(), who);
+      if ('group' in group && (await contactList.find(who)) === undefined) return { kind: 'group', ref: group.group.ref, name: group.group.name };
+      const found = await contactList.find(who);
+      const id = DeviceIdSchema.safeParse(found?.deviceId ?? who);
+      return id.success ? { kind: 'contact', deviceId: id.data } : undefined;
+    };
+    let destination: Destination;
+    if (flags.group !== undefined) {
+      const found = matchGroup(await client.establishedGroups(), flags.group);
+      if ('error' in found) fail(`${found.error} — see: npm run cli -- groups ${name}`);
+      destination = { kind: 'group', ref: found.group.ref, name: found.group.name };
+    } else {
+      const to = DeviceIdSchema.safeParse((await contactList.find(flags.to!))?.deviceId ?? flags.to);
+      if (!to.success) fail(`${name} has no contact called "${flags.to}" — see: npm run cli -- contacts ${name}`);
+      destination = { kind: 'contact', deviceId: to.data };
+    }
     // A file comes with its message and is fetched at once, as a message is shown at once:
     // downloaded, verified, decrypted, kept — then the backend is told (D24).
     const receiving = new Set<Promise<void>>();
@@ -718,10 +842,15 @@ async function main(): Promise<void> {
     await client.connect();
     warnIfRefused(await client.syncContacts());
     client.settleGroups().catch(() => {}); // how a group ended, for those not yet told
-    const contact = await profiles.contactBook(name).get(to.data);
+    const describeDestination = async (d: Destination): Promise<string> => {
+      if (d.kind === 'group') return `writing to the group "${d.name}" — each member gets a message of their own`;
+      const contact = await profiles.contactBook(name).get(d.deviceId);
+      return contact
+        ? `writing to ${contact.alias ?? contact.label}  ${d.deviceId}`
+        : `${d.deviceId} is not one of your contacts: nothing you type will be sent`;
+    };
     console.log(`you are    ${identity.initials ?? '?'}  ${identity.deviceId}`);
-    if (contact) console.log(`writing to ${contact.alias ?? contact.label}  ${to.data}`);
-    else console.log(`${to.data} is not one of your contacts: nothing you type will be sent`);
+    console.log(await describeDestination(destination));
     console.log(
       withReceipt
         ? 'receipts: what is printed here is said to be read, files saved downloaded, and group invitations seen, as they come'
@@ -732,28 +861,61 @@ async function main(): Promise<void> {
     for await (const line of lines) {
       const parsed = parseLine(line);
       if (parsed.kind === 'skip') continue;
+      if (parsed.kind === 'to') {
+        const chosen = await destinationOf(parsed.who);
+        if (!chosen) console.log(`> no contact or group called "${parsed.who}": still ${(await describeDestination(destination))}`);
+        else {
+          destination = chosen;
+          console.log(`> ${await describeDestination(destination)}`);
+        }
+        continue;
+      }
       if (parsed.kind === 'seen') {
         // Over the websocket, like "> delete": a receipt to each sender, now (D26).
         console.log(seenLine(await receipts.seen()));
         continue;
       }
       if (parsed.kind === 'delete') {
+        if (destination.kind === 'group') {
+          console.log(`> ${DELETE_COMMAND} takes back what you sent one person: choose them first, with "${TO_COMMAND} <contact>"`);
+          continue;
+        }
         // The backend does not say what it deleted: that would say what was delivered.
-        client.unsend(to.data);
+        client.unsend(destination.deviceId);
         console.log(DELETED_LINE);
         continue;
       }
       try {
         if (parsed.kind === 'file') {
-          const { attachment, encryptedSize, messageIds } = await sendFile(client, [to.data], parsed.path);
+          const where = destination;
+          if (where.kind === 'group') {
+            // One key for all, one upload: each member is sent the key in a message of its own (D29).
+            const { attachment, encryptedSize, receipt } = await sendFileToGroup(client, where.ref, parsed.path);
+            for (const { messageId } of receipt.sent) receipts.sent(messageId, { file: attachment.name ?? 'a file' });
+            for (const line of groupFileSentLines({ name: attachment.name ?? 'a file', size: attachment.size }, encryptedSize, receipt)) {
+              console.log(line.replace(/^(sent)/, '> $1'));
+            }
+            continue;
+          }
+          const { attachment, encryptedSize, messageIds } = await sendFile(client, [where.deviceId], parsed.path);
           for (const id of messageIds) receipts.sent(id, { file: attachment.name ?? 'a file' });
           console.log(`> sent ${attachment.name}: ${attachment.size} bytes, ${encryptedSize} encrypted`);
           continue;
         }
-        const { messageId } = await client.send(to.data, parsed.text);
+        if (destination.kind === 'group') {
+          const receipt = await client.sendToGroup(destination.ref, parsed.text);
+          for (const { messageId } of receipt.sent) receipts.sent(messageId, { text: parsed.text });
+          for (const line of groupSentLines(receipt)) console.log(line);
+          continue;
+        }
+        const { messageId } = await client.send(destination.deviceId, parsed.text);
         receipts.sent(messageId, { text: parsed.text });
         console.log('> sent');
       } catch (error) {
+        if (error instanceof GroupRefused) {
+          console.log(`> not sent: ${error.message}`);
+          continue;
+        }
         if (error instanceof FileCommandError || (error instanceof ServerError && error.code === 'files_unavailable')) {
           console.log(`> not sent: ${describeFileError(error)}`);
           continue;

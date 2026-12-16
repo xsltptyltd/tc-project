@@ -12,7 +12,7 @@
 // may not hold every contact anyway. Nobody asks a member about another member either:
 // the answer would say whether two people know each other, to someone they never told.
 import { groupMemberTag } from 'tc-crypto';
-import type { DeviceId, GroupId, GroupInvitePayload } from 'tc-protocol';
+import type { DeviceId, GroupId, GroupInvitePayload, GroupRef } from 'tc-protocol';
 import { nameOf, type Contact } from './contacts';
 import type { Group } from './group-book';
 import { stateOfInvitation, type InvitationState, type StoredInvitation } from './invitation-book';
@@ -38,6 +38,14 @@ export const UNKNOWN_MEMBER = '?';
  * name to choose, and none to send.
  */
 export const groupNameOf = (names: string[]): string => names.join(GROUP_NAME_SEPARATOR);
+
+/** The longest nickname a group is given on a device. */
+export const GROUP_NICKNAME_MAX_LENGTH = 48;
+
+/** A nickname for a group that cannot be used: blank, too long, or the name another group has here. */
+export class GroupNicknameRefused extends Error {
+  override name = 'GroupNicknameRefused';
+}
 
 /** A group request that cannot be made: nothing was sent. */
 export class GroupRefused extends Error {
@@ -211,10 +219,27 @@ export function viewOfInvitation(
 /** A group this device is in (D28): named by its members, as this device calls them. */
 export interface GroupView {
   id: GroupId;
-  /** Everyone's names, as this device calls them, itself as itself: `AZ - BB - CD`. */
+  /**
+   * How this device's person names the group (D29): the nickname it gave it, on this device
+   * only — or, without one, everyone's names (`membersName`). The name to show.
+   */
   name: string;
-  /** Who proposed it, unless they are no longer a contact. */
+  /** Everyone's names, as this device calls them, itself as itself: `AZ - BB - CD`. Whatever the nickname. */
+  membersName: string;
+  /** The nickname this device gave it, if any. The backend, and the other members, never know it. */
+  nickname?: string;
+  /**
+   * How messages and notices name this group (`groupRef`, tc-crypto): the handle to give
+   * `TcClient.sendToGroup`, `leaveGroup`, `deleteGroup` and `setGroupNickname`.
+   */
+  ref: GroupRef;
+  /** Who proposed it, unless they are no longer a contact — or it is this device. See `madeByMe`. */
   creator?: GroupMember;
+  /**
+   * Whether this device made the group (D29): only then can it delete it for everyone. `creator` is
+   * about the others, so it is never this device.
+   */
+  madeByMe: boolean;
   /** Everyone but this device, in the creator's order. */
   members: GroupMember[];
   createdAt: number;
@@ -230,9 +255,14 @@ export function viewOfGroup(group: Group, self: DeviceId, selfName: string, cont
     return name;
   });
   const creator = others.find((m) => m.deviceId === group.creator);
+  const membersName = groupNameOf(names);
   return {
     id: group.id,
-    name: groupNameOf(names),
+    name: group.nickname ?? membersName,
+    membersName,
+    ...(group.nickname && { nickname: group.nickname }),
+    madeByMe: group.creator === self,
+    ref: group.ref,
     ...(creator && { creator }),
     members: others,
     createdAt: group.createdAt,

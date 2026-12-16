@@ -5,7 +5,9 @@ import {
   createAuthToken,
   decryptFrom,
   encryptFor,
+  groupFingerprint,
   groupMemberTag,
+  groupRef,
   invitationKey,
   invitationMac,
   invitationTokenId,
@@ -24,7 +26,9 @@ import {
   type DeviceId,
   type ErrorCode,
   type FileAttachment,
+  type GroupConfirmPayload,
   type GroupId,
+  type GroupRef,
   type GroupExitPayload,
   type GroupInvitePayload,
   type GroupResultPayload,
@@ -35,10 +39,13 @@ import {
 import { ContactList, MemoryContactBook, nameOf, NotAContact, type Contact, type ContactBook } from './contacts';
 import {
   examineInvitation,
+  GROUP_NICKNAME_MAX_LENGTH,
+  GroupNicknameRefused,
   GroupRefused,
   groupKey,
   groupNameOf,
   statusOf,
+  UNKNOWN_MEMBER,
   viewOfGroup,
   viewOfInvitation,
   type GroupInvitation,
@@ -80,6 +87,25 @@ export interface IncomingMessage {
    * `downloadLink` and decrypt it — then `acknowledgeFile` (D24).
    */
   file?: FileAttachment;
+  /**
+   * The group it was said in (D29), if the sender said so. A context, not a permission: the
+   * message reached this device because it was encrypted for it, as any is. `name` is this
+   * device's own name for the group (its nickname, or its members') — only when this device is
+   * in that group and the sender is in it too; without it, the group is one this device is not
+   * in — it left, or it was deleted while the message waited, or it was never in it.
+   */
+  group?: { ref: GroupRef; name?: string };
+}
+
+/**
+ * What `sendToGroup` did (D29): the message goes to each member on its own, so each can
+ * have gone or not. `sent` — the backend took it, no more (D14); `failed` — not sent to them,
+ * because they are not (for the backend) a contact, or the connection failed.
+ */
+export interface GroupSendReceipt {
+  group: GroupView;
+  sent: Array<{ to: GroupMember; messageId: string }>;
+  failed: Array<{ to: GroupMember; reason: 'not_a_contact' | 'not_sent' }>;
 }
 
 /**
@@ -187,12 +213,15 @@ export interface ContactRemoval {
 /**
  * What `onGroupChange` is told (D28): a member `left` — they removed someone they share the
  * group with — or was `removed` by the group's creator; or this device was `taken_out` — the
- * group's creator removed it. The group as it is now, or as it was if this device is out of it.
+ * group's creator removed it. Also (D29) the group was `deleted` by its creator — this device is out
+ * of it; or a member's check of the group at its creation came: `verified` — it holds the same
+ * list as this device — or `mismatch` — it does not, and this device left the group, as they did:
+ * the creator gave them different lists. The group as it is now, or as it was if this device is out of it.
  */
 export interface GroupChange {
-  kind: 'left' | 'removed' | 'taken_out';
+  kind: 'left' | 'removed' | 'taken_out' | 'deleted' | 'verified' | 'mismatch';
   group: GroupView;
-  /** Who left, or was taken out: never this device. */
+  /** Who left, or was taken out, or whose check it was: never this device. */
   member?: GroupMember;
 }
 
@@ -467,16 +496,21 @@ export class TcClient {
    * check does not depend on the backend being honest.
    *
    * With `file`, the message carries a file already uploaded — its id, key and check
-   * value — encrypted with the text, so only `to` can read them (D24).
+   * value — encrypted with the text, so only `to` can read them (D24). With `group`, it says it
+   * was said in that group (D29): to one member, as `sendToGroup` does for all of them.
    */
-  async send(to: DeviceId, text: string, file?: FileAttachment): Promise<SendReceipt> {
+  async send(to: DeviceId, text: string, file?: FileAttachment, group?: GroupRef): Promise<SendReceipt> {
+    return this.sendMessage(to, text, file, group);
+  }
+
+  private async sendMessage(to: DeviceId, text: string, file?: FileAttachment, group?: GroupRef): Promise<SendReceipt> {
     if (!(await this.contacts.get(to))) throw new NotAContact(to);
     const sentAt = Math.floor(Date.now() / 1000);
     // Recorded as the answer is handled, before any later event: a receipt is believed
     // only for a message recorded as sent to the one it comes from (D26). Only messages
     // are recorded — never receipts — so there is no receipt for a receipt.
     let recorded: Promise<void> = Promise.resolve();
-    const reply = await this.sendInOrder(to, { v: 1, text, ...(file && { file }) }, {
+    const reply = await this.sendInOrder(to, { v: 1, text, ...(file && { file }), ...(group && { group }) }, {
       onSent: (sent) => {
         recorded = this.sent.put({ id: sent.messageId, to, sentAt, ...(file && { fileId: file.id }) });
       },
@@ -484,6 +518,162 @@ export class TcClient {
     // The message is sent either way: if it could not be recorded, its receipt is ignored.
     await recorded.catch(() => {});
     return { messageId: reply.messageId };
+  }
+
+  /**
+   * Says `text` to everyone else in the group `ref` (D29): one ordinary message to each member,
+   * encrypted for each, and each carrying the group's ref, so that a member shows it as said in
+   * that group. Nothing is checked of the group again: it was, once, when it was created. The
+   * backend sees messages to several contacts, as ever, and nothing of a group.
+   *
+   * Each member is its own send, so each can fail on its own (`GroupSendReceipt.failed`); with
+   * `file`, one already uploaded for all of them (`uploadLink` with every member). Rejects with
+   * `GroupRefused` if this device is not in that group.
+   */
+  async sendToGroup(
+    ref: GroupRef,
+    text: string,
+    file?: FileAttachment,
+    /** Members to leave out, and say so: those a file was not uploaded for (`groupUploadLink`). */
+    options: { skip?: DeviceId[] } = {},
+  ): Promise<GroupSendReceipt> {
+    const { group, view } = await this.groupByRef(ref);
+    const contacts = await this.contacts.list();
+    const receipt: GroupSendReceipt = { group: view, sent: [], failed: [] };
+    for (const deviceId of group.roster.filter((d) => d !== this.identity.deviceId)) {
+      const contact = contacts.find((c) => c.deviceId === deviceId);
+      const to = { deviceId, name: contact ? nameOf(contact) : UNKNOWN_MEMBER };
+      if (options.skip?.includes(deviceId)) {
+        receipt.failed.push({ to, reason: 'not_a_contact' });
+        continue;
+      }
+      try {
+        receipt.sent.push({ to, messageId: (await this.sendMessage(deviceId, text, file, ref)).messageId });
+      } catch (error) {
+        const refused = error instanceof NotAContact || (error instanceof ServerError && error.code === 'not_a_contact');
+        receipt.failed.push({ to, reason: refused ? 'not_a_contact' : 'not_sent' });
+      }
+    }
+    return receipt;
+  }
+
+  /**
+   * The link to upload a file of `size` bytes for everyone else in the group `ref` — **one upload, and
+   * one key for all of them** (D23, D24, D29): the file is encrypted once; the key goes to each member
+   * in a message of its own, encrypted for that member (`sendToGroup` with the file), and each member
+   * has a grant of its own to download it. Nobody is encrypted for separately: the file is not.
+   *
+   * The backend refuses a link for everyone if any one is not a contact of this device *as it knows it*
+   * (D19) — for a group, that would be one member blocking the file for all. So if it does, this device
+   * asks the backend whom it does have (`backendContacts`) and asks again for those; the others are
+   * `skipped`, and are told so by `sendToGroup` (`failed`, `not_a_contact`). Rejects with `GroupRefused`
+   * if this device is not in the group, or is left with nobody to send to.
+   */
+  async groupUploadLink(ref: GroupRef, size: number): Promise<{ link: UploadLink; receivers: GroupMember[]; skipped: GroupMember[] }> {
+    const { group } = await this.groupByRef(ref);
+    const contacts = await this.contacts.list();
+    const members = group.roster
+      .filter((d) => d !== this.identity.deviceId)
+      .map((deviceId): GroupMember => {
+        const contact = contacts.find((c) => c.deviceId === deviceId);
+        return { deviceId, name: contact ? nameOf(contact) : UNKNOWN_MEMBER };
+      });
+    // A member this device has not met in person is never written to (D20).
+    let receivers = members.filter((m) => contacts.some((c) => c.deviceId === m.deviceId));
+    if (receivers.length === 0) throw new GroupRefused('there is nobody in that group to send to');
+    try {
+      const link = await this.uploadLink(receivers.map((m) => m.deviceId), size);
+      return { link, receivers, skipped: members.filter((m) => !receivers.includes(m)) };
+    } catch (error) {
+      if (!(error instanceof ServerError && error.code === 'not_a_contact')) throw error;
+    }
+    const known = await this.backendContacts();
+    receivers = receivers.filter((m) => known.has(m.deviceId));
+    if (receivers.length === 0) throw new GroupRefused('the server has none of that group as your contacts: meet and add each other again');
+    const link = await this.uploadLink(receivers.map((m) => m.deviceId), size);
+    return { link, receivers, skipped: members.filter((m) => !receivers.includes(m)) };
+  }
+
+  /**
+   * Who the backend has as this device's contacts. Only for asking it about a group: what a device
+   * believes of its contacts is its own book (D20), and the answer is never used to add one.
+   */
+  async backendContacts(): Promise<Set<DeviceId>> {
+    return new Set((await this.request({ action: 'contacts' }, 'contacts')).contacts);
+  }
+
+  /**
+   * Gives the group `ref` a nickname, or takes it away (`undefined`) — on this device, and
+   * nowhere else (D29): it is kept in this device's own group book and never sent — not to the
+   * other members, not to the backend. A group is named by its members without one. Rejects with
+   * `GroupNicknameRefused` if it is blank, longer than `GROUP_NICKNAME_MAX_LENGTH`, or already
+   * the name another group of this device has; with `GroupRefused` if this device is not in it.
+   */
+  async setGroupNickname(ref: GroupRef, nickname: string | undefined): Promise<GroupView> {
+    const { group } = await this.groupByRef(ref);
+    const trimmed = nickname?.trim();
+    if (nickname !== undefined) {
+      if (!trimmed) throw new GroupNicknameRefused('a nickname cannot be blank');
+      if (trimmed.length > GROUP_NICKNAME_MAX_LENGTH) {
+        throw new GroupNicknameRefused(`a nickname is ${GROUP_NICKNAME_MAX_LENGTH} characters at most`);
+      }
+      // eslint-disable-next-line no-control-regex
+      if (/[\u0000-\u001f\u007f]/.test(trimmed)) throw new GroupNicknameRefused('a nickname cannot have control characters');
+      const contacts = await this.contacts.list();
+      const taken = (await this.groupBook.list())
+        .filter((g) => g.ref !== ref)
+        .flatMap((g) => {
+          const v = viewOfGroup(g, this.identity.deviceId, this.ownName, contacts);
+          return [v.name, v.membersName];
+        });
+      if (taken.includes(trimmed)) throw new GroupNicknameRefused('another group here already has that name');
+    }
+    await this.groupBook.setNickname(group.ref, trimmed);
+    return (await this.groupByRef(ref)).view;
+  }
+
+  /**
+   * This device leaves the group `ref` (D29): it is out of its book, and each other member is
+   * told — `group_exit`, as when a member removes a contact (D28) — and takes this device out
+   * of its list. Anyone may leave, the creator too (the group stays, and no longer says who made
+   * it). Messages from members still waiting for this device arrive all the same, said in a
+   * group it is no longer in. A member that cannot be told — not connected — is not, later: it
+   * keeps this device in its list until it learns otherwise (D28). Resolves the group as it was.
+   */
+  async leaveGroup(ref: GroupRef): Promise<GroupView> {
+    const { group, view } = await this.groupByRef(ref);
+    await this.groupBook.remove(group.ref);
+    await this.tellMembers(group, { v: 1, type: 'group_exit', id: group.id });
+    return view;
+  }
+
+  /**
+   * The creator deletes the group `ref`, for everyone (D29): out of its book, and each member is
+   * told, and is out of it too. Only its creator can; anyone else can `leaveGroup`. A group is
+   * not changed, so to have another, make one again (`createGroup`), which every member checks
+   * afresh. Messages still waiting when it was deleted are delivered all the same.
+   */
+  async deleteGroup(ref: GroupRef): Promise<GroupView> {
+    const { group, view } = await this.groupByRef(ref);
+    if (group.creator !== this.identity.deviceId) {
+      throw new GroupRefused('only the person who made a group can delete it for everyone; you can leave it');
+    }
+    await this.groupBook.remove(group.ref);
+    await this.tellMembers(group, { v: 1, type: 'group_exit', id: group.id, deleted: true });
+    return view;
+  }
+
+  private async groupByRef(ref: GroupRef): Promise<{ group: Group; view: GroupView }> {
+    const group = (await this.groupBook.list()).find((g) => g.ref === ref);
+    if (!group) throw new GroupRefused('you are not in that group');
+    return { group, view: viewOfGroup(group, this.identity.deviceId, this.ownName, await this.contacts.list()) };
+  }
+
+  /** Tells everyone else in `group` something: each on its own, and those who cannot be told are not. */
+  private async tellMembers(group: Group, payload: Payload): Promise<void> {
+    for (const to of group.roster.filter((d) => d !== this.identity.deviceId)) {
+      await this.sendInOrder(to, payload).catch(() => {});
+    }
   }
 
   /**
@@ -726,18 +916,58 @@ export class TcClient {
         await this.proposals.markTold(proposal.id, deviceId);
       }
     }
+    await this.announceGroups(contacts);
+  }
+
+  /**
+   * The check of a group, once, when it is created (D29): this device tells every other member
+   * the fingerprint of the list it accepted, and they tell it theirs. The creator could give each
+   * invitee a different list; the members, who have all met, are the ones who can see it. Until
+   * every member was told, each time this is called it tries again — a member that hears twice
+   * checks twice, which changes nothing.
+   */
+  private async announceGroups(contacts: Contact[]): Promise<void> {
+    const me = this.identity.deviceId;
+    for (const group of await this.groupBook.list()) {
+      if (group.announced || !group.fingerprint) continue;
+      let told = true;
+      for (const to of group.roster.filter((d) => d !== me && contacts.some((c) => c.deviceId === d))) {
+        if (!this.connected) {
+          told = false;
+          break;
+        }
+        try {
+          await this.sendInOrder(to, { v: 1, type: 'group_confirm', group: group.ref, fingerprint: group.fingerprint });
+        } catch (error) {
+          if (!(error instanceof ServerError && error.code === 'not_a_contact')) {
+            told = false;
+            break;
+          }
+        }
+      }
+      if (told) await this.groupBook.markAnnounced(group.ref);
+    }
   }
 
   /** The group a proposal became: this device's own record of it, once. */
   private async establish(proposal: Proposal): Promise<void> {
     // With too few left, the group is gone already: contacts ended, one by one (D21, D28).
     if (proposal.invitees.length < 2) return;
+    // Once: a group its creator left or deleted is not made again by the next settling (D29).
+    if (proposal.established) return;
     await this.groupBook.add({
       id: proposal.id,
       creator: this.identity.deviceId,
       createdAt: Math.floor(Date.now() / 1000),
       roster: [this.identity.deviceId, ...proposal.invitees],
+      // The list it gave each invitee — the same one — as it stands now (D29).
+      fingerprint: groupFingerprint(
+        this.identity.deviceId,
+        proposal.id,
+        [this.identity.deviceId, ...proposal.invitees].map((d) => groupMemberTag(this.identity.deviceId, proposal.id, d)),
+      ),
     });
+    await this.proposals.markEstablished(proposal.id);
   }
 
   private inBackground(work: Promise<unknown>): void {
@@ -981,6 +1211,19 @@ export class TcClient {
       this.removing.delete(deviceId);
     }
     return this.sayWhoLeft(deviceId, shared);
+  }
+
+  /**
+   * What `removeContact(deviceId)` would do to the groups this device shares with them, before it is
+   * done, so that the person can be told (D28): the groups this device would leave — it did not make
+   * them — and the ones it made, which it stays in and from which they are taken out. Changes nothing
+   * and sends nothing; works offline.
+   */
+  async previewRemoval(deviceId: DeviceId): Promise<ContactRemoval> {
+    const me = this.identity.deviceId;
+    const result: ContactRemoval = { left: [], removed: [] };
+    for (const { group, view } of await this.sharedGroups(deviceId)) (group.creator === me ? result.removed : result.left).push(view);
+    return result;
   }
 
   /**
@@ -1237,6 +1480,13 @@ export class TcClient {
     if (!found) return;
     const before = viewOfGroup(found, me, this.ownName, contacts);
     const member = { deviceId: sender.deviceId, name: nameOf(sender) };
+    if (payload.deleted) {
+      // The creator deleted the group, for everyone: nobody else can.
+      if (found.creator !== sender.deviceId) return;
+      await this.groupBook.remove(found.ref);
+      for (const listener of this.groupChangeListeners) listener({ kind: 'deleted', group: before });
+      return;
+    }
     if (payload.member === undefined) {
       // The sender left: whoever it is.
       await this.groupBook.dropMember(found.ref, sender.deviceId);
@@ -1425,13 +1675,80 @@ export class TcClient {
           : contacts.find((c) => groupMemberTag(sender.deviceId, stored.id, c.deviceId) === tag)?.deviceId,
       );
       if (roster.some((d) => d === undefined)) return; // someone it met is no longer a contact: not a group it can be in
-      await this.groupBook.add({ id: stored.id, creator: sender.deviceId, createdAt: Math.floor(Date.now() / 1000), roster: roster as DeviceId[] });
+      await this.groupBook.add({
+        id: stored.id,
+        creator: sender.deviceId,
+        createdAt: Math.floor(Date.now() / 1000),
+        roster: roster as DeviceId[],
+        fingerprint: groupFingerprint(sender.deviceId, stored.id, stored.tags),
+      });
       status = 'created';
+      // The list this device joined is now its group: tell the others, so they can compare (D29).
+      this.inBackground(this.settleGroups());
     }
     const moved = await this.invitationBook.move(sender.deviceId, stored.id, status === 'created' ? ['joined'] : ['invited', 'joined'], status);
     if (!moved) return;
     const view = viewOfInvitation(moved, this.identity.deviceId, this.ownName, await this.contacts.list(), Math.floor(Date.now() / 1000));
     if (view) for (const listener of this.groupResultListeners) listener(view, status);
+  }
+
+  /**
+   * `sender`, a member, says which list it accepted for the group (D29). Compared with the one
+   * this device accepted — the group in its book, or the invitation it joined and was not yet told
+   * was created. The same: the group is one, as far as these two can tell. Not the same: the creator
+   * gave them different lists, and this device leaves the group — as `sender` does on its side, being
+   * told this device's list in answer — or, if it only joined, the invitation is cancelled. From someone this device does not have in its
+   * list it compares nothing; it says its own, once, so that they can compare (`reply`).
+   * About a group this device is not in, nothing.
+   */
+  private async handleGroupConfirm(sender: Contact, payload: GroupConfirmPayload): Promise<void> {
+    const me = this.identity.deviceId;
+    const contacts = await this.contacts.list();
+    const group = (await this.groupBook.list()).find((g) => g.ref === payload.group);
+    const joined = group ? undefined : (await this.invitationBook.list()).find((i) => i.status === 'joined' && groupKey(i.creator, i.id) === payload.group);
+    const mine = group ? group.fingerprint : joined && groupFingerprint(joined.creator, joined.id, joined.tags);
+    if (!mine) return;
+    const listed = group
+      ? group.roster.includes(sender.deviceId)
+      : joined!.tags.includes(groupMemberTag(joined!.creator, joined!.id, sender.deviceId));
+    if (!listed) {
+      // Someone who has this device in their group, and this device does not have them: the lists differ.
+      if (!payload.reply) {
+        this.inBackground(this.sendInOrder(sender.deviceId, { v: 1, type: 'group_confirm', group: payload.group, fingerprint: mine, reply: true }));
+      }
+      return;
+    }
+    const member = { deviceId: sender.deviceId, name: nameOf(sender) };
+    let view: GroupView;
+    if (group) {
+      view = viewOfGroup(group, me, this.ownName, contacts);
+    } else {
+      const held = viewOfInvitation(joined!, me, this.ownName, contacts, Math.floor(Date.now() / 1000));
+      if (!held) return;
+      view = {
+        id: held.groupId,
+        name: held.name,
+        membersName: held.name,
+        madeByMe: false,
+        ref: payload.group,
+        creator: held.creator,
+        members: held.members,
+        createdAt: joined!.receivedAt,
+      };
+    }
+    if (mine === payload.fingerprint) {
+      for (const listener of this.groupChangeListeners) listener({ kind: 'verified', group: view, member });
+      return;
+    }
+    // Not the group the creator told this member of: this device is out of it, on its own side. And
+    // `sender` is told this device's own list, if it was not by this device's own check already — its
+    // group may be gone here before this device said anything, and both must find out.
+    if (!payload.reply) {
+      this.inBackground(this.sendInOrder(sender.deviceId, { v: 1, type: 'group_confirm', group: payload.group, fingerprint: mine, reply: true }));
+    }
+    if (group) await this.groupBook.remove(group.ref);
+    else await this.invitationBook.move(joined!.creator, joined!.id, ['joined'], 'cancelled');
+    for (const listener of this.groupChangeListeners) listener({ kind: 'mismatch', group: view, member });
   }
 
   /**
@@ -1452,6 +1769,17 @@ export class TcClient {
     const status = statusOf(proposal, this.ownName, await this.contacts.list(), Math.floor(Date.now() / 1000));
     const from = { deviceId: sender.deviceId, name: nameOf(sender) };
     for (const listener of this.groupStatusListeners) listener(status, from, what);
+  }
+
+  /**
+   * The group a message says it was said in (D29), as this device can tell: named if this device
+   * is in it and `from` is in it; otherwise only its ref. Only a label — nothing is refused, and
+   * a message for a group that is gone since is shown all the same.
+   */
+  private async contextOf(ref: GroupRef, from: DeviceId): Promise<{ ref: GroupRef; name?: string }> {
+    const group = (await this.groupBook.list()).find((g) => g.ref === ref && g.roster.includes(from));
+    if (!group) return { ref };
+    return { ref, name: viewOfGroup(group, this.identity.deviceId, this.ownName, await this.contacts.list()).name };
   }
 
   /** Once per connection for each message; a repeat within one connection is not needed. */
@@ -1528,6 +1856,14 @@ export class TcClient {
           this.acknowledge(id);
           return;
         }
+        if (payload.type === 'group_confirm') {
+          // Nobody to tell: keep it on the backend, for a client that has someone.
+          if (this.groupChangeListeners.length === 0) return;
+          await this.handleGroupConfirm(sender, payload);
+          this.delivered.add(id);
+          this.acknowledge(id);
+          return;
+        }
         if (payload.type === 'group_result') {
           // Nobody to tell: keep it on the backend, for a client that has someone.
           if (this.groupResultListeners.length === 0) return;
@@ -1548,6 +1884,7 @@ export class TcClient {
           name: nameOf(sender),
           text: payload.text,
           ...(payload.file && { file: payload.file }),
+          ...(payload.group !== undefined && { group: await this.contextOf(payload.group, from) }),
         };
         for (const listener of this.messageListeners) listener(message);
         // The app has it now, so the backend deletes it (D9): from here on it exists only

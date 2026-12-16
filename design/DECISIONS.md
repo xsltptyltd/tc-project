@@ -791,7 +791,7 @@ copy is to a message. The bytes stay where they are; each receiver's access is i
   kept would fix it, at the price of a message coming twice if the app fails mid-way.
 - **One upload, several receivers.** `upload_link` takes up to 50 receivers, all
   contacts; the sender sends each the key in a message of its own — cheap, the file is
-  not encrypted again. Groups (later) use the same.
+  not encrypted again. Groups use the same, with one key for all of them (D29).
 - **Removing a contact** ends each one's grants for the other's files; a file nobody
   else is waiting for is deleted at once (D5).
 - **The backend tells nobody** (D14): the answer to `file_ack` is the same whatever
@@ -1360,7 +1360,7 @@ left is gone; with two, still a group.
   (above), and cancels it for those waiting.
 
 **Not decided, for the next steps:**
-- *One creator, several lists.* A creator that sends each invitee a different list can still
+- *One creator, several lists (solved by a check at creation, D29).* A creator that sends each invitee a different list can still
   make each believe in a different group: the `created` message only proves, to one member, that
   the list it joined is the one it is told of. Members must be able to compare what they accepted
   (a hash of the list in every group message) before the group is trusted as one.
@@ -1375,7 +1375,7 @@ left is gone; with two, still a group.
 - *All or nothing is the worst experience:* one person who has not met another, or says no, and
   nothing is made. Letting those who can form a smaller group, and helping the creator see whom
   to leave out, is for later.
-- Leaving a group; adding members; messages to a group; the app (which listens for none of this).
+- Leaving a group; messages to a group: D29. Adding members: not done, on purpose. The app (which listens for none of this).
 
 **Built:** the CLI's `group-create`, `groups`, `invitations`, `join` and `decline`, and the
 invitation, the verdict, `> seen` and how a group ended in `cli chat`; `TcClient.createGroup`,
@@ -1401,3 +1401,168 @@ still open: two members of one group read the same on a screen where one of them
 itself and the other shares their initials (`Coach - BB - BB`); a lie in an answer is believed,
 and kills the group for those who joined; and a group of two devices the server does not know are
 contacts is created all the same.
+
+## D29 — After a group is created: one check, a label on messages, a nickname, leaving, deleting
+
+D28 ends with a group that exists on its members' devices. What a group *does* after that is
+small, and is built the way the rest is: **the backend still knows nothing of it** — no group frame,
+no route, no record (D7, D16). A message to a group is one ordinary message to each member (D28);
+what is new is only inside the ciphertext, and on the devices.
+
+**What "a group" is for a message: a context, not a permission.** A message is encrypted for one
+person (D2) and that is what lets them read it. `MessagePayloadSchema` gains one optional field,
+`group`: the group's **ref** (`groupRef`, `tc-crypto`: the creator's own tag, `groupMemberTag(creator,
+id, creator)`, the key the group book already uses). It says "this was said within that group".
+- The receiver shows it so if it is in that group **and the sender is in it too** — by its own name
+  for it (below). Otherwise it shows the message all the same, with the ref and no name: a group
+  it has left, or that was deleted while the message waited, or that it was never in, or that the
+  sender only says it is in. Nothing is refused, and nothing is checked of the group on each
+  message: the group was checked once, at its creation, and that is all.
+- **So a message still waiting when the group is deleted is delivered**, as it would be from any
+  contact, and can be read: it was encrypted for the person. Asked whether the backend would still
+  send it: yes — it is a message between two contacts, and the backend does not know groups exist.
+  The only thing the backend ever deletes because of the end of something is what waits between
+  two contacts when they stop being contacts (D21). Nothing else (`unsend`, D17) is asked of it
+  when a group ends.
+- A client that does not know `group` ignores it and shows the text (older clients).
+
+**The check that the group is one: once, at creation, and only then** (`GroupConfirmPayloadSchema`,
+`{ v: 1, type: 'group_confirm', group, fingerprint }`). The problem D28 left open: a creator could
+give each invitee a list of its own, each passing the invitee's checks (it is in it, the creator is
+in it, it knows everyone), and make each believe in a different group. Only the members can see it,
+since they have all met each other, so they compare among themselves:
+- **The fingerprint** (`groupFingerprint`): a hash of the creator, the group's id and the members'
+  tags, *sorted*, so that the order the creator gave — which only decides how a group reads —
+  does not matter; who is in it does. Every member makes it from what it accepted: the same
+  for all if the creator gave all the same list.
+- **Each member tells each other member its fingerprint, once**, when the group exists for it: the
+  creator when the last one joined, the others when told it is created. n(n−1) small messages at
+  most, for a group of at most 51, once in the group's life; encrypted for each; not `lasting`.
+  Kept in the group book until every member was told (`announced`), and tried again at the next
+  connection (`settleGroups`) if one could not be: a member that hears twice compares twice,
+  which changes nothing.
+- **The receiver compares with its own.** If it has the group, with the fingerprint it stored when it
+  created it (the list *as it was accepted*, not as the group has become); if it has only joined and
+  was not yet told it is created, with the one of the invitation it holds — so the order in which
+  members get the creator's word does not matter. The same: `verified`, told to the app
+  (`onGroupChange`). Not the same: **`mismatch`** — the creator told the two different things. The
+  receiver leaves the group, quietly on the backend, and says so to the app; and it **answers with
+  its own fingerprint** (`reply: true`), so that the other sees the difference too even if its own
+  group was dropped before it said anything. Each side then leaves.
+- **From someone it does not have in its list** — who has it in theirs — it compares nothing: it
+  says its own fingerprint once (`reply`), so that they can see the lists differ. A reply is never
+  answered in turn.
+- **Believed only for what the device holds:** about a group it is not in and has not joined, nothing.
+  A contact who knows a group's id and is not in this device's list cannot break the group by
+  sending a wrong fingerprint — only a member it lists can, and a member could always leave: a
+  broken group is the safe failure.
+- **Not on each message.** Messages do not carry the fingerprint. A member cannot leave anyone
+  out after creation (no adding, below), so the list cannot change under the group: what was
+  checked at creation is what the group is. Leaving only shrinks it, which harms nobody's security.
+- **What it does not do:** it does not show *who* the creator lied to, and it does not prove that a
+  member joined when the creator says so: a creator who says "created" to Bob while Carol
+  declined leaves Bob with a group Carol does not have, and Carol's check of Bob finds nothing to
+  compare (she has none) — the same case as a member who never answers: the group is established
+  on each device, and verified only with those who answered. Accepted; `verified` is not
+  persisted, so an app shows it as it comes.
+
+**A nickname for a group, on this device only** (`setGroupNickname`). Without one a group is named
+by its members, as D28 says. With one, it is what this device's person calls it: kept in the group book
+beside the group — never sent, to the other members or to the backend, and not a field of any
+payload — at most 48 characters, no control characters, and not what another group of this device
+is called. The members' name is still there (`membersName`), and a message in the group reads
+`[Climbing]` to the one who named it and `[AZ - BB - CD]` to the others. `cli group-nickname`
+needs no connection — it is the simplest way to see that nothing leaves. A nickname goes with the
+group: the group is removed from the book, and it goes.
+
+**Leaving, and deleting.**
+- **`leaveGroup`**: this device is out of its book, and tells every other member (`group_exit`, no
+  `member`, as in D28); they drop it. Anyone can, the creator too — the group stays, and no longer
+  says who made it (D28). A member not told — not connected — is not, later: the same
+  open problem as D28's. Messages from the others still waiting for this device arrive, said in a
+  group it is no longer in.
+- **`deleteGroup`**: only the creator. It tells every member (`group_exit` with `deleted: true`, not
+  with `member`), and each removes the group. Believed only from the group's creator, for a
+  group the device is in. To have it again, make a new one: every member checks it afresh.
+- **A group that was left or deleted is not made again by its creator's proposal.** The proposal
+  stays `created` for the two days it is kept, and `settleGroups` wrote the group to the book
+  from it at each connection: a deleted group would have come back. The proposal now records that
+  it was established once (`ProposalBook.markEstablished`). (Found by the simulation, not a test.)
+- **Nothing is added to a group.** No adding a member, as decided: delete and make again, or leave.
+
+**A file shared with a group: one key for all, one upload, a grant for each** (`sendFileToGroup`,
+`groupUploadLink`; `cli group-send-file`, `> file` in a chat with a group chosen). D23 and D24 already
+made this possible — a group only uses it: nothing is encrypted for each member but the message.
+- The file is encrypted **once**, with **one key of its own**, and uploaded **once**: `upload_link` for every
+  other member at once (at most 50: `GROUP_MAX_MEMBERS` was chosen for it, D28), one object on the server.
+- The key — with the file's id and check value — goes to each member in **a message of its own**, encrypted
+  for that member (D2), saying which group it was said in. So every member holds the *same* key, and the
+  messages differ. A member who leaves still has what it already downloaded, as anyone has what they were sent;
+  the key opens nothing else.
+- Each member has **a grant of its own** (D24): downloaded, verified, kept, then `file_ack` — after which it is
+  given no link again; the file goes with the last. A member offline keeps its grant for a day, as its message
+  waits. A contact of the sender who is not in the group has no grant and is refused; a member who left the
+  group before the file was sent is not sent the key, and has no grant.
+- The receipts are per member (D26): the sender hears from each device that it has the file, by name
+  (`> BB has [file: plan.txt]`) — the backend says nothing (D14).
+- **One member must not block the rest.** The backend refuses `upload_link` for everyone if any receiver is not a
+  contact *as it knows it* (D19) — for a group, one missing contact (D28's "backend that lacks a contact")
+  would stop the file for all. `groupUploadLink` then asks the backend whom it has (`backendContacts`) and asks
+  again for those; the others are left out and **said so** (`failed`, `not_a_contact`), not sent the key.
+  A member whose key message fails after the upload keeps a grant that nobody collects: the file is then
+  deleted at expiry, a day at most, not after the last (D8) — accepted.
+- **Streaming, and whole in memory.** The CLI encrypts as it reads (files of any size, `FILE_MAX_BYTES`); the
+  app and `tc-client` hold the file whole (`sendFileToGroup` in `file-transfer.ts`, 25 MB at most).
+
+**Sending** (`sendToGroup(ref, text, file?)`): one `send` per member, in the roster's order, each
+recorded in the `SentBook` as a message to that member — so read receipts (D26) are per person,
+as they are for any message, and a file goes with one upload for all (D24, `uploadLink` with
+every member; `cli chat` does it). Each can fail on its own: the receipt says who the backend took
+it for and who it refused (`not_a_contact`, D19) or could not be reached. D28's open problem of a
+backend that lacks a contact is unchanged: the sender sees it for the members it concerns, and
+that is all it can be told.
+
+**The terminal has the phone's dropdown**: `cli chat <name> --group <group>` or `--to <contact>`, and
+`> to <contact or group>` changes who the next lines go to; everything that comes in is printed,
+from anyone, as `< BB [AZ - BB - CD]  text` for a message said in a group. `cli group-send`,
+`group-nickname`, `group-leave`, `group-delete`. A group is found by its nickname, by its members'
+names, or by four characters of its id.
+
+**What each side learns, added to D28.** The backend: messages to several contacts, in a burst — as
+it already sees for any person who writes to several — and, at a group's creation, n(n−1)
+messages between the members. It cannot tell them from messages. The members: that the creator
+gave them a different list, if it did. Nobody learns a nickname.
+
+**In the web app** (`mobile-app/`, tested in a browser: `npm run test:e2e`, `e2e/groups.e2e.test.ts`).
+The group is a destination beside people in the same drawer, shown with the people it reaches; a
+message to it is one line in the one thread, with a receipt per person (`sent to BB, CD · read by BB`);
+one received says `AZ · in <the group's name on this phone>`, and pressing it chooses the group to
+reply to — the person's act, as for a person. A file or picture to a group is `sendFileToGroup` (one key for all, one upload, a member the server lost does not stop the others); a picture is shown in every member's chat, and in the sender's own. The screens: groups (invitations, groups, proposals),
+new group, one group (members, nickname, leave, delete). **What the app does not announce**: a member
+leaving or taken out (`left`, `removed`), and the check passing (`verified`) — the list of who a
+message reaches just follows; it says `deleted`, and a `mismatch`, because those are what the person must
+know. Removing a contact **asks first** which groups it would leave and which it made (`previewRemoval`),
+and says the others in them are told — D28's rule, unchanged, now told to the person before and
+not only after. `GroupView.madeByMe` says whether this device can delete a group (`creator` is about
+the others). The name of a group follows its members (D28), so it changes when one goes: a nickname is
+what keeps it.
+
+**Not decided, for later:**
+- *Verified persisted.* A group is established on each device and verified only with those who
+  answered; whether an app should show "checked with everyone", and what it does for a member who
+  never answers, is for the app.
+- *A member that cannot be told of a leave or a delete* — still not retried (D28).
+- *The creator being the only one who can delete* — another member who wants the group gone
+  leaves it; it cannot end it for the others.
+- *A smaller group instead of all or nothing*, and the app (D28).
+
+**Built:** `TcClient.groupUploadLink`, `backendContacts`, `sendToGroup(…, { skip })`, `sendFileToGroup`; the CLI's
+`group-send-file` and `> file` in a group (`cli/src/file-transfer.ts`); scene 25 of `simulate-groups`. `TcClient.sendToGroup`, `setGroupNickname`, `leaveGroup`, `deleteGroup`, `send(…, group)`;
+`onGroupChange` with `deleted`, `verified`, `mismatch`; `IncomingMessage.group`; the payloads and
+`groupRef`, `groupFingerprint`; the `GroupBook`'s fingerprint, nickname and `announced`; the
+proposal's `established`. The CLI's `group-send`, `group-nickname`, `group-leave`, `group-delete`,
+`chat --group` and `> to`. Tests: `tc-client/test/group-messages.test.ts`, `group-book.test.ts`,
+`proposals.test.ts`, `tc-crypto/test/group.test.ts`, `tc-protocol/test/protocol.test.ts`,
+`cli/test/group-chat.test.ts`, `cli/test/commands.test.ts`. **Played:** `npm run simulate-groups`,
+scenes 23 (the check, speaking, a nickname, leaving, deleting with a message on its way) and 24 (a
+creator who tells two members different lists).

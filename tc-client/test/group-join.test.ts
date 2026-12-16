@@ -80,7 +80,8 @@ describe('joining and declining', () => {
       client.onGroupInvite((i) => into.invitations.push(i));
       client.onGroupStatus((status, from, what) => into.statuses.push({ status, from: nameOf(from.deviceId), what }));
       client.onGroupResult((invitation, result) => into.results.push({ invitation, result }));
-      client.onGroupChange((change) => into.changes.push(change));
+      // Who left, who was taken out: not the members' check of the group at its creation (D29), which has its own tests.
+      client.onGroupChange((change) => change.kind !== 'verified' && change.kind !== 'mismatch' && into.changes.push(change));
     }
     return client;
   }
